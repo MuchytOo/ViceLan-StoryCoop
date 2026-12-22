@@ -21,6 +21,7 @@
 //! runs, [`entities`] the neighbourhood the host replicates, and [`model`] the
 //! game's model keys.
 
+pub mod codec;
 pub mod config;
 pub mod entities;
 pub mod glide;
@@ -33,8 +34,14 @@ pub mod netio;
 pub mod proto;
 pub mod relay;
 pub mod share;
+pub mod story;
+pub mod stream;
 pub mod ws;
 
+#[cfg(windows)]
+mod audio;
+#[cfg(windows)]
+mod capture;
 #[cfg(windows)]
 mod game;
 #[cfg(windows)]

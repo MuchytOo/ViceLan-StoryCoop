@@ -4,18 +4,32 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::entities::Seen;
 use crate::proto::{Gun, Ride, Shot, World};
+use crate::story::{Hit, StoryState};
 
 /// How long the host's neighbourhood stays usable without a new packet.
 const REMOTES_ALIVE: Duration = Duration::from_secs(2);
 
+/// How long the host's story state stays fresh without a new packet.
+const STORY_ALIVE: Duration = Duration::from_secs(5);
+
 /// How many rounds may wait in either direction.  A burst is a dozen; past
 /// this the oldest is dropped rather than the queue growing without end.
 const MAX_SHOTS: usize = 96;
+
+/// Latest decoded cutscene video frame received from the host.
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u32>,
+    pub at: Instant,
+}
 
 /// The local player, as the fiber last saw it.
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +90,13 @@ pub struct Status {
     pub lan_addr: String,
     /// Why the LAN relay is not running although it was asked to.
     pub lan_error: String,
+    /// Story Co-op live status fields shown in the F7 STORY tab and HUD.
+    pub story_in_mission: bool,
+    pub story_in_cutscene: bool,
+    pub story_objective: String,
+    pub stream_active: bool,
+    pub stream_viewers: usize,
+    pub stream_status: String,
 }
 
 /// What the menu asks the net thread to do.  The thread owns the socket; the
@@ -106,6 +127,12 @@ pub struct Shared {
     local_remotes: Mutex<Option<Vec<Seen>>>,
     /// The peds and vehicles around the host, and when the packet arrived.
     remotes: Mutex<Option<(Vec<Seen>, Instant)>>,
+    /// Host's own story state, written by fiber and sent by net thread.
+    local_story: Mutex<Option<StoryState>>,
+    /// Latest story state received from the host.
+    story: Mutex<Option<(StoryState, Instant)>>,
+    /// Peer UID of the lobby host, learned from packets with `r == "host"`.
+    host_uid: Mutex<Option<String>>,
     peers: Mutex<HashMap<String, Peer>>,
     status: Mutex<Status>,
     /// Queued menu actions, taken by the net thread.
@@ -117,6 +144,18 @@ pub struct Shared {
     fired: Mutex<Vec<Shot>>,
     /// Rounds the other players fired, waiting for the fiber to fire them here.
     shots: Mutex<Vec<(String, Shot)>>,
+    /// Hits reported by this client against replicated host entities.
+    hits_out: Mutex<Vec<Hit>>,
+    /// Hits received by the host from clients against replicated host entities.
+    hits_in: Mutex<Vec<(String, Hit)>>,
+    /// Manual cutscene stream override on the host (never bumps session epoch).
+    manual_cutscene: AtomicBool,
+    /// One-shot rally request on the client (never bumps session epoch).
+    rally_requested: AtomicBool,
+    /// One-shot board host vehicle request on the client (never bumps epoch).
+    board_requested: AtomicBool,
+    /// Latest decoded video frame from the host's cutscene stream.
+    video_frame: Mutex<Option<VideoFrame>>,
 }
 
 impl Default for Shared {
@@ -133,12 +172,21 @@ impl Shared {
             world: Mutex::new(None),
             local_remotes: Mutex::new(None),
             remotes: Mutex::new(None),
+            local_story: Mutex::new(None),
+            story: Mutex::new(None),
+            host_uid: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
             epoch: AtomicU64::new(0),
             fired: Mutex::new(Vec::new()),
             shots: Mutex::new(Vec::new()),
+            hits_out: Mutex::new(Vec::new()),
+            hits_in: Mutex::new(Vec::new()),
+            manual_cutscene: AtomicBool::new(false),
+            rally_requested: AtomicBool::new(false),
+            board_requested: AtomicBool::new(false),
+            video_frame: Mutex::new(None),
         }
     }
 
@@ -242,6 +290,15 @@ impl Shared {
         self.local_remotes.lock().ok().and_then(|l| l.clone())
     }
 
+    /// True when the host's latest snapshot includes any script/mission/event entity.
+    pub fn local_has_mission_entities(&self) -> bool {
+        self.local_remotes
+            .lock()
+            .ok()
+            .and_then(|l| l.as_ref().map(|v| v.iter().any(|s| s.ms)))
+            .unwrap_or(false)
+    }
+
     /// The neighbourhood the host last sent.
     pub fn set_remotes(&self, list: Vec<Seen>) {
         if let Ok(mut slot) = self.remotes.lock() {
@@ -274,6 +331,140 @@ impl Shared {
         if let Ok(mut slot) = self.remotes.lock() {
             *slot = None;
         }
+    }
+
+    pub fn set_local_story(&self, story: Option<StoryState>) {
+        if let Ok(mut slot) = self.local_story.lock() {
+            *slot = story;
+        }
+    }
+
+    pub fn local_story(&self) -> Option<StoryState> {
+        self.local_story.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn set_story(&self, story: StoryState) {
+        if let Ok(mut slot) = self.story.lock() {
+            *slot = Some((story, Instant::now()));
+        }
+    }
+
+    pub fn story(&self) -> Option<StoryState> {
+        let slot = self.story.lock().ok()?;
+        let (story, at) = slot.as_ref()?;
+        if at.elapsed() > STORY_ALIVE {
+            return None;
+        }
+        Some(story.clone())
+    }
+
+    pub fn clear_story(&self) {
+        if let Ok(mut slot) = self.story.lock() {
+            *slot = None;
+        }
+    }
+
+    pub fn set_host_uid(&self, uid: &str) {
+        if !uid.is_empty()
+            && let Ok(mut slot) = self.host_uid.lock()
+        {
+            *slot = Some(uid.to_string());
+        }
+    }
+
+    pub fn host_uid(&self) -> Option<String> {
+        self.host_uid.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn clear_host_uid(&self) {
+        if let Ok(mut slot) = self.host_uid.lock() {
+            *slot = None;
+        }
+    }
+
+    pub fn push_hit_out(&self, hit: Hit) {
+        if let Ok(mut queue) = self.hits_out.lock() {
+            if queue.len() >= MAX_SHOTS {
+                queue.remove(0);
+            }
+            queue.push(hit);
+        }
+    }
+
+    pub fn take_hits_out(&self) -> Vec<Hit> {
+        self.hits_out.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    pub fn push_hit_in(&self, from: &str, hit: Hit) {
+        if let Ok(mut queue) = self.hits_in.lock() {
+            if queue.len() >= MAX_SHOTS {
+                queue.remove(0);
+            }
+            queue.push((from.to_string(), hit));
+        }
+    }
+
+    pub fn take_hits_in(&self) -> Vec<(String, Hit)> {
+        self.hits_in.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    pub fn manual_cutscene(&self) -> bool {
+        self.manual_cutscene.load(Ordering::Relaxed)
+    }
+
+    pub fn set_manual_cutscene(&self, on: bool) {
+        self.manual_cutscene.store(on, Ordering::Relaxed);
+    }
+
+    pub fn toggle_manual_cutscene(&self) -> bool {
+        !self.manual_cutscene.fetch_xor(true, Ordering::Relaxed)
+    }
+
+    pub fn request_rally(&self) {
+        self.rally_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_rally_request(&self) -> bool {
+        self.rally_requested.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn request_board(&self) {
+        self.board_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_board_request(&self) -> bool {
+        self.board_requested.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn set_video_frame(&self, width: u32, height: u32, bgra: Vec<u32>) {
+        if let Ok(mut slot) = self.video_frame.lock() {
+            let seq = slot.as_ref().map(|f| f.seq + 1).unwrap_or(1);
+            *slot = Some(VideoFrame { seq, width, height, bgra, at: Instant::now() });
+        }
+    }
+
+    pub fn take_video_frame_if_newer(&self, last_seq: u64) -> Option<VideoFrame> {
+        let slot = self.video_frame.lock().ok()?;
+        let frame = slot.as_ref()?;
+        if frame.seq > last_seq {
+            Some(frame.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_video_frame(&self) {
+        if let Ok(mut slot) = self.video_frame.lock() {
+            *slot = None;
+        }
+    }
+
+    pub fn video_fresh(&self, within: Duration) -> bool {
+        self.video_frame
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|f| f.at.elapsed() <= within))
+            .unwrap_or(false)
     }
 
     pub fn upsert_peer(&self, uid: &str, peer: Peer) {
@@ -463,5 +654,47 @@ mod tests {
         // The oldest went, the newest stayed.
         assert_eq!(fired.last().unwrap().dm, MAX_SHOTS as i32 + 9);
         assert_eq!(s.take_shots().len(), MAX_SHOTS);
+    }
+
+    #[test]
+    fn story_state_hits_flags_and_video_frames_work() {
+        let s = Shared::new();
+        assert!(s.story().is_none());
+        let st = StoryState { r: "host".into(), m: true, c: true, o: "Follow Lucia".into(), ..StoryState::default() };
+        s.set_local_story(Some(st.clone()));
+        assert_eq!(s.local_story(), Some(st.clone()));
+        s.set_story(st.clone());
+        assert_eq!(s.story(), Some(st));
+        s.clear_story();
+        assert!(s.story().is_none());
+
+        let hit = Hit::new(0x1234, [1.0, 2.0, 3.0], 99, 25, 0, true);
+        s.push_hit_out(hit);
+        assert_eq!(s.take_hits_out(), vec![hit]);
+        assert!(s.take_hits_out().is_empty());
+        s.push_hit_in("cli", hit);
+        assert_eq!(s.take_hits_in(), vec![("cli".into(), hit)]);
+        assert!(s.take_hits_in().is_empty());
+
+        let ep = s.epoch();
+        assert!(s.toggle_manual_cutscene());
+        assert!(s.manual_cutscene());
+        assert!(!s.toggle_manual_cutscene());
+        s.request_rally();
+        assert!(s.take_rally_request());
+        assert!(!s.take_rally_request());
+        s.request_board();
+        assert!(s.take_board_request());
+        assert!(!s.take_board_request());
+        assert_eq!(s.epoch(), ep, "story flags must not disconnect the lobby");
+
+        assert!(!s.video_fresh(Duration::from_secs(1)));
+        s.set_video_frame(2, 2, vec![0xFF00_0000; 4]);
+        assert!(s.video_fresh(Duration::from_secs(1)));
+        let f = s.take_video_frame_if_newer(0).unwrap();
+        assert_eq!((f.seq, f.width, f.height), (1, 2, 2));
+        assert!(s.take_video_frame_if_newer(1).is_none());
+        s.clear_video_frame();
+        assert!(!s.video_fresh(Duration::from_secs(1)));
     }
 }

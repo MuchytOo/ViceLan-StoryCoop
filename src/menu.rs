@@ -79,6 +79,15 @@ pub enum Action {
     Hud(bool),
     Entities(bool),
     EntMax(usize),
+    StoryCoop(bool),
+    StreamCutscenes(bool),
+    StreamDialogueAudio(bool),
+    StreamQuality(config::StreamQuality),
+    StoryAutoRally(bool),
+    StoryEntMax(usize),
+    ToggleForceCutscene,
+    RallyToHost,
+    BoardHostVehicle,
     /// Put this text on the clipboard.
     Copy(String),
 }
@@ -99,6 +108,8 @@ pub struct View<'a> {
     pub peers: &'a [String],
     /// Whether the status line is on.
     pub hud: bool,
+    /// Whether the host has manually forced cutscene streaming ON (F9).
+    pub force_cutscene: bool,
     /// A clock in milliseconds: the caret blinks and notes fade on it.
     pub ms: u64,
 }
@@ -117,17 +128,19 @@ impl View<'_> {
 pub enum Tab {
     Host,
     Join,
+    Story,
     Players,
     Options,
 }
 
-const TABS: [Tab; 4] = [Tab::Host, Tab::Join, Tab::Players, Tab::Options];
+const TABS: [Tab; 5] = [Tab::Host, Tab::Join, Tab::Story, Tab::Players, Tab::Options];
 
 impl Tab {
     fn label(self) -> &'static str {
         match self {
             Tab::Host => "HOST",
             Tab::Join => "JOIN",
+            Tab::Story => "STORY",
             Tab::Players => "PLAYERS",
             Tab::Options => "OPTIONS",
         }
@@ -202,6 +215,15 @@ enum Item {
     Hud,
     Entities,
     EntMax,
+    StoryCoop,
+    StreamCutscenes,
+    StreamDialogueAudio,
+    StreamQuality,
+    StoryAutoRally,
+    StoryEntMax,
+    ToggleForceCutscene,
+    RallyToHost,
+    BoardHostVehicle,
 }
 
 /// One line of a tab.
@@ -234,7 +256,7 @@ impl Line {
 // The layout, in screen fractions.
 const X: f32 = 0.040;
 const Y: f32 = 0.090;
-const W: f32 = 0.380;
+const W: f32 = 0.430;
 const PAD: f32 = 0.016;
 const HEAD: f32 = 0.058;
 const TABBAR: f32 = 0.040;
@@ -371,9 +393,18 @@ impl Menu {
             vk::LEFT | vk::RIGHT => {
                 let step = if vk == vk::LEFT { -1 } else { 1 };
                 match current {
-                    Some(item @ (Item::MaxPlayers | Item::EntMax | Item::Hud | Item::Entities)) => {
-                        self.adjust(item, step, view, &mut out)
-                    }
+                    Some(
+                        item @ (Item::MaxPlayers
+                        | Item::EntMax
+                        | Item::Hud
+                        | Item::Entities
+                        | Item::StoryCoop
+                        | Item::StreamCutscenes
+                        | Item::StreamDialogueAudio
+                        | Item::StreamQuality
+                        | Item::StoryAutoRally
+                        | Item::StoryEntMax),
+                    ) => self.adjust(item, step, view, &mut out),
                     _ if !repeat => self.step_tab(step),
                     _ => {}
                 }
@@ -405,6 +436,17 @@ impl Menu {
             }
             Item::Hud => out.push(Action::Hud(!view.hud)),
             Item::Entities => out.push(Action::Entities(!view.cfg.entities)),
+            Item::StoryCoop => out.push(Action::StoryCoop(!view.cfg.story_coop)),
+            Item::StreamCutscenes => out.push(Action::StreamCutscenes(!view.cfg.stream_cutscenes)),
+            Item::StreamDialogueAudio => {
+                out.push(Action::StreamDialogueAudio(!view.cfg.stream_dialogue_audio))
+            }
+            Item::StreamQuality => out.push(Action::StreamQuality(view.cfg.stream_quality.step(step))),
+            Item::StoryAutoRally => out.push(Action::StoryAutoRally(!view.cfg.story_auto_rally)),
+            Item::StoryEntMax => {
+                let n = (view.cfg.story_ent_max as i32 + step).clamp(4, 64) as usize;
+                out.push(Action::StoryEntMax(n));
+            }
             _ => {}
         }
     }
@@ -422,7 +464,36 @@ impl Menu {
                 let n = if view.cfg.ent_max >= 24 { 1 } else { view.cfg.ent_max + 1 };
                 out.push(Action::EntMax(n));
             }
-            Item::Hud | Item::Entities => self.adjust(item, 1, view, out),
+            Item::StoryEntMax => {
+                let n = if view.cfg.story_ent_max >= 64 { 4 } else { view.cfg.story_ent_max + 4 };
+                out.push(Action::StoryEntMax(n.min(64)));
+            }
+            Item::Hud
+            | Item::Entities
+            | Item::StoryCoop
+            | Item::StreamCutscenes
+            | Item::StreamDialogueAudio
+            | Item::StreamQuality
+            | Item::StoryAutoRally => self.adjust(item, 1, view, out),
+            Item::ToggleForceCutscene => {
+                out.push(Action::ToggleForceCutscene);
+                self.say(
+                    if view.force_cutscene {
+                        "stopped manual cutscene stream"
+                    } else {
+                        "forcing cutscene stream ON"
+                    },
+                    ink::DIM,
+                );
+            }
+            Item::RallyToHost => {
+                out.push(Action::RallyToHost);
+                self.say("rallying to host...", ink::DIM);
+            }
+            Item::BoardHostVehicle => {
+                out.push(Action::BoardHostVehicle);
+                self.say("boarding host vehicle...", ink::DIM);
+            }
             Item::StartHost => {
                 let Some(port) = self.port.parse::<u16>().ok().filter(|p| *p >= 1024) else {
                     self.say("the port is a number from 1024 to 65535", ink::BAD);
@@ -632,6 +703,96 @@ impl Menu {
                     lines.push(Line::Text("Joining stops your server.".into(), ink::WARN));
                 }
             }
+            Tab::Story => {
+                if status.connected {
+                    let mode_label = if status.story_in_cutscene {
+                        ("IN CUTSCENE", ink::WARN)
+                    } else if status.story_in_mission {
+                        ("IN MISSION", ink::OK)
+                    } else {
+                        ("FREE ROAM", ink::DIM)
+                    };
+                    let mut card = vec![
+                        ("STORY CO-OP STATUS".into(), 0.012, ink::MUTED),
+                        (mode_label.0.into(), 0.020, mode_label.1),
+                    ];
+                    if !status.stream_status.is_empty() {
+                        card.push((clip(&status.stream_status, 42), 0.013, ink::DIM));
+                    }
+                    if !status.story_objective.is_empty() {
+                        card.push((clip(&status.story_objective, 42), 0.013, ink::ACCENT));
+                    }
+                    lines.push(Line::Card(card));
+                }
+                lines.push(Line::Item {
+                    item: Item::StoryCoop,
+                    label: "Story Co-op mode".into(),
+                    value: on_off(view.cfg.story_coop).into(),
+                    tint: if view.cfg.story_coop { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
+                    item: Item::StreamCutscenes,
+                    label: "Cutscene video & audio".into(),
+                    value: on_off(view.cfg.stream_cutscenes).into(),
+                    tint: if view.cfg.stream_cutscenes { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
+                    item: Item::StreamDialogueAudio,
+                    label: "Mission dialogue audio".into(),
+                    value: on_off(view.cfg.stream_dialogue_audio).into(),
+                    tint: if view.cfg.stream_dialogue_audio { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
+                    item: Item::StreamQuality,
+                    label: "Stream quality".into(),
+                    value: view.cfg.stream_quality.as_str().to_ascii_uppercase(),
+                    tint: ink::ACCENT,
+                });
+                lines.push(Line::Item {
+                    item: Item::StoryAutoRally,
+                    label: "Auto-rally after cutscenes".into(),
+                    value: on_off(view.cfg.story_auto_rally).into(),
+                    tint: if view.cfg.story_auto_rally { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
+                    item: Item::StoryEntMax,
+                    label: "Mission entities shared".into(),
+                    value: view.cfg.story_ent_max.to_string(),
+                    tint: ink::TEXT,
+                });
+                if status.connected {
+                    if status.role == "host" || view.hosting() {
+                        let key = view.cfg.cutscene_key.to_ascii_uppercase();
+                        let (label, danger) = if view.force_cutscene {
+                            (format!("STOP CUTSCENE STREAM ({key})"), true)
+                        } else {
+                            (format!("FORCE CUTSCENE STREAM ({key})"), false)
+                        };
+                        lines.push(Line::Button { item: Item::ToggleForceCutscene, label, danger });
+                    } else {
+                        let key = view.cfg.rally_key.to_ascii_uppercase();
+                        lines.push(Line::Button {
+                            item: Item::RallyToHost,
+                            label: format!("TELEPORT TO HOST ({key})"),
+                            danger: false,
+                        });
+                        lines.push(Line::Button {
+                            item: Item::BoardHostVehicle,
+                            label: "BOARD HOST VEHICLE".into(),
+                            danger: false,
+                        });
+                    }
+                }
+                lines.push(Line::Text(
+                    format!(
+                        "{} cutscene stream   {} rally to host   stream port {}",
+                        view.cfg.cutscene_key.to_ascii_uppercase(),
+                        view.cfg.rally_key.to_ascii_uppercase(),
+                        view.cfg.effective_stream_port()
+                    ),
+                    ink::MUTED,
+                ));
+            }
             Tab::Players => {
                 if status.connected {
                     let me = if status.name.is_empty() { "you".to_string() } else { format!("{} (you)", status.name) };
@@ -700,7 +861,7 @@ impl Menu {
         rect(&mut out, X, Y, W, height, ink::PANEL);
         rect(&mut out, X, Y, W, HEAD, ink::HEADER);
         rect(&mut out, X, Y, W, 0.003, ink::ACCENT);
-        text(&mut out, "VICE LAN", X + PAD, Y + (HEAD - 0.024) * 0.5, 0.024, ink::TEXT, 0);
+        text(&mut out, "VICE LAN  STORY CO-OP", X + PAD, Y + (HEAD - 0.020) * 0.5, 0.020, ink::TEXT, 0);
         let (state, tint) = state_chip(view);
         text(&mut out, &state, X + W - PAD, Y + (HEAD - 0.014) * 0.5, 0.014, tint, 2);
 
@@ -715,7 +876,7 @@ impl Menu {
                 rect(&mut out, x, top + TABBAR - 0.003, cell, 0.003, ink::ACCENT);
             }
             let tint = if picked { ink::TEXT } else { ink::MUTED };
-            text(&mut out, tab.label(), x + cell * 0.5, top + (TABBAR - 0.015) * 0.5, 0.015, tint, 1);
+            text(&mut out, tab.label(), x + cell * 0.5, top + (TABBAR - 0.014) * 0.5, 0.014, tint, 1);
         }
         rect(&mut out, X, top + TABBAR, W, 0.0012, ink::LINE);
 
@@ -763,7 +924,7 @@ impl Menu {
                     text(out, &format!("{shown}{caret}"), X + FIELD_AT + 0.008, ty, SIZE, ink::TEXT, 0);
                     return;
                 }
-                let adjustable = matches!(item, Item::MaxPlayers | Item::EntMax);
+                let adjustable = matches!(item, Item::MaxPlayers | Item::EntMax | Item::StreamQuality | Item::StoryEntMax);
                 let value = if hot && adjustable { format!("<  {value}  >") } else { clip(value, 26) };
                 text(out, &value, X + W - PAD, ty, SIZE, *tint, 2);
             }
@@ -895,7 +1056,14 @@ mod tests {
         }
 
         fn view(&self) -> View<'_> {
-            View { status: &self.status, cfg: &self.cfg, peers: &self.peers, hud: true, ms: 1000 }
+            View {
+                status: &self.status,
+                cfg: &self.cfg,
+                peers: &self.peers,
+                hud: true,
+                force_cutscene: false,
+                ms: 1000,
+            }
         }
     }
 
@@ -934,7 +1102,9 @@ mod tests {
         assert_eq!(menu.tab(), Tab::Host);
         press(&mut menu, &world, &[key(vk::E)]);
         assert_eq!(menu.tab(), Tab::Join);
-        press(&mut menu, &world, &[key(vk::Q), key(vk::Q)]);
+        press(&mut menu, &world, &[key(vk::E)]);
+        assert_eq!(menu.tab(), Tab::Story);
+        press(&mut menu, &world, &[key(vk::Q), key(vk::Q), key(vk::Q)]);
         assert_eq!(menu.tab(), Tab::Options);
         // On a row with nothing to adjust, the arrows move between tabs too.
         press(&mut menu, &world, &[key(vk::E), key(vk::RIGHT)]);
@@ -1025,6 +1195,42 @@ mod tests {
     }
 
     #[test]
+    fn story_tab_controls_work_for_host_and_client() {
+        let mut host = World::new();
+        host.status.enabled = true;
+        host.status.connected = true;
+        host.status.role = "host".into();
+        host.status.story_in_mission = true;
+        host.status.story_objective = "Follow the van".into();
+
+        let mut menu = Menu::new();
+        press(&mut menu, &host, &[key(F7), key(vk::E), key(vk::E)]);
+        assert_eq!(menu.tab(), Tab::Story);
+        assert_eq!(press(&mut menu, &host, &[key(vk::ENTER)]), vec![Action::StoryCoop(false)]);
+        // Stream quality row (4th row -> index 3).
+        assert_eq!(
+            press(&mut menu, &host, &[key(vk::DOWN), key(vk::DOWN), key(vk::DOWN), key(vk::RIGHT)]),
+            vec![Action::StreamQuality(config::StreamQuality::High)]
+        );
+        // Host button at bottom (UP wraps to last item).
+        assert_eq!(
+            press(&mut menu, &host, &[key(vk::DOWN), key(vk::DOWN), key(vk::DOWN), key(vk::ENTER)]),
+            vec![Action::ToggleForceCutscene]
+        );
+
+        let mut cli = World::new();
+        cli.cfg.mode = Mode::Join;
+        cli.status.enabled = true;
+        cli.status.connected = true;
+        cli.status.role = "client".into();
+        let mut cli_menu = Menu::new();
+        press(&mut cli_menu, &cli, &[key(F7), key(vk::E)]);
+        assert_eq!(cli_menu.tab(), Tab::Story);
+        assert_eq!(press(&mut cli_menu, &cli, &[key(vk::UP), key(vk::ENTER)]), vec![Action::BoardHostVehicle]);
+        assert_eq!(press(&mut cli_menu, &cli, &[key(vk::UP), key(vk::ENTER)]), vec![Action::RallyToHost]);
+    }
+
+    #[test]
     fn everything_drawn_stays_on_screen() {
         let mut world = World::new();
         world.status.enabled = true;
@@ -1032,7 +1238,7 @@ mod tests {
         world.peers = (0..8).map(|i| format!("player{i}")).collect();
         let mut menu = Menu::new();
         press(&mut menu, &world, &[key(F7)]);
-        for _ in 0..4 {
+        for _ in 0..5 {
             for d in menu.draw(&world.view()) {
                 if let Draw::Rect { x, y, w, h, .. } = d {
                     assert!(x >= 0.0 && y >= 0.0 && x + w <= 1.0 && y + h <= 1.0, "{d:?}");

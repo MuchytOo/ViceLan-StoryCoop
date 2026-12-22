@@ -22,6 +22,7 @@ use crate::live::Live;
 use crate::netio::Url;
 use crate::proto::{self, Gun, Message, Shot, State};
 use crate::share::{Command, Peer, Shared};
+use crate::story::{Hit, StoryState};
 use crate::ws::{Event, Ws};
 
 /// Where the net thread writes what happened.
@@ -117,6 +118,9 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
             shared.clear_peers();
             shared.set_world(None);
             shared.clear_remotes();
+            shared.clear_story();
+            shared.clear_host_uid();
+            shared.clear_video_frame();
             backoff = 2;
             std::thread::sleep(Duration::from_millis(200));
             continue;
@@ -138,11 +142,17 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                     s.error = why.clone();
                     s.players.clear();
                     s.role.clear();
+                    s.story_in_mission = false;
+                    s.story_in_cutscene = false;
+                    s.story_objective.clear();
                     s.note = format!("ViceLAN: {why}");
                 });
                 shared.clear_peers();
                 shared.set_world(None);
                 shared.clear_remotes();
+                shared.clear_story();
+                shared.clear_host_uid();
+                shared.clear_video_frame();
             }
             Ok(()) => {}
         }
@@ -309,9 +319,11 @@ fn relay(
         s.since = Some(Instant::now());
     });
     let period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
-    let ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
+    let story_period = Duration::from_millis(250);
     let mut next_state = Instant::now();
     let mut next_entities = Instant::now();
+    let mut next_story = Instant::now();
+    let mut last_story_key: Option<(bool, bool, bool, bool, String, u32, bool, bool, u16, bool)> = None;
     let mut next_ping = Instant::now();
     let mut ping_ms = 0u32;
     loop {
@@ -356,10 +368,57 @@ fn relay(
                 json!({ "lobby_id": lobby_id, "data": shot.value() }),
             ))?;
         }
+        // Co-op damage reports against replicated host entities.
+        for hit in shared.take_hits_out() {
+            ws.send_text(&proto::envelope(
+                "relay",
+                json!({ "lobby_id": lobby_id, "data": hit.value() }),
+            ))?;
+        }
+        // Authoritative Story Co-op state from the host (immediate on change,
+        // otherwise every 250 ms).
+        if role == HOST
+            && cfg.story_coop
+            && let Some(mut story) = shared.local_story()
+        {
+            let key = story.change_key();
+            let changed = match &last_story_key {
+                Some(prev) => {
+                    prev.0 != key.0
+                        || prev.1 != key.1
+                        || prev.2 != key.2
+                        || prev.3 != key.3
+                        || prev.4 != key.4
+                        || prev.5 != key.5
+                        || prev.6 != key.6
+                        || prev.7 != key.7
+                        || prev.8 != key.8
+                        || prev.9 != key.9
+                }
+                None => true,
+            };
+            if changed || now >= next_story {
+                next_story = now + story_period;
+                last_story_key = Some((key.0, key.1, key.2, key.3, key.4.to_string(), key.5, key.6, key.7, key.8, key.9));
+                story.r = HOST.to_string();
+                ws.send_text(&proto::envelope(
+                    "relay",
+                    json!({ "lobby_id": lobby_id, "data": story.value() }),
+                ))?;
+            }
+        }
         // The host's neighbourhood: the peds and the vehicles around it, on
         // their own packet, so a client can rebuild what it would not see.
         if cfg.entities && now >= next_entities {
-            next_entities = now + ent_period;
+            let ent_hz = if role == HOST
+                && cfg.story_coop
+                && (shared.status().story_in_mission || shared.local_has_mission_entities())
+            {
+                cfg.ent_hz.clamp(1, 15).max(12)
+            } else {
+                cfg.ent_hz.clamp(1, 15)
+            };
+            next_entities = now + Duration::from_millis(1000 / ent_hz as u64);
             if role == HOST
                 && let Some(list) = shared.local_remotes()
             {
@@ -474,6 +533,24 @@ fn handle(
                 }
                 return Ok(false);
             }
+            // Co-op hit report against a replicated host entity (`t` = "h").
+            if data.get("t").and_then(Value::as_str) == Some("h") {
+                if let Ok(hit) = serde_json::from_value::<Hit>(data) {
+                    shared.push_hit_in(&from, hit);
+                }
+                return Ok(false);
+            }
+            // Authoritative Story Co-op state (`t` = "st"): host only.
+            if data.get("t").and_then(Value::as_str) == Some("st") {
+                let host = data.get("r").and_then(Value::as_str) == Some(HOST);
+                if host
+                    && let Ok(story) = serde_json::from_value::<StoryState>(data)
+                {
+                    shared.set_host_uid(&from);
+                    shared.set_story(story);
+                }
+                return Ok(false);
+            }
             // The host's neighbourhood is its own packet kind (`t` = "e").
             if data.get("t").and_then(Value::as_str) == Some("e") {
                 let host = data.get("r").and_then(Value::as_str) == Some(HOST);
@@ -489,14 +566,18 @@ fn handle(
             if !state.is_state() {
                 if state.t == "bye" {
                     shared.drop_peer(&from);
+                    if shared.host_uid().as_deref() == Some(from.as_str()) {
+                        shared.clear_host_uid();
+                    }
                 }
                 return Ok(false);
             }
             // A host says what its game has; the others follow it.
-            if state.from_host()
-                && let Some(world) = state.world()
-            {
-                shared.set_world(Some(world));
+            if state.from_host() {
+                shared.set_host_uid(&from);
+                if let Some(world) = state.world() {
+                    shared.set_world(Some(world));
+                }
             }
             let name = if state.n.is_empty() { short(&from) } else { state.n.clone() };
             shared.upsert_peer(
@@ -534,6 +615,9 @@ fn handle(
             (log)(&format!("vicelan: {name} left"));
             players.retain(|p| p != &name);
             shared.drop_peer(uid);
+            if shared.host_uid().as_deref() == Some(uid) {
+                shared.clear_host_uid();
+            }
             Ok(true)
         }
         "lobby_info" => {
@@ -794,5 +878,43 @@ mod tests {
         );
         handle(&shared, &client, &mut players, &mut ping, &log).unwrap();
         assert!(shared.remotes().is_none());
+    }
+
+    #[test]
+    fn host_story_state_and_hit_reports_are_routed_properly() {
+        let shared = Shared::new();
+        let mut players = Vec::new();
+        let mut ping = 0;
+        let log: Log = Arc::new(|_| {});
+
+        let host_story = relay_of(
+            "anon_host",
+            r#"{"t":"st","r":"host","m":true,"c":true,"o":"Meet at the beach","cv":3,"s":true,"sp":7778}"#,
+        );
+        handle(&shared, &host_story, &mut players, &mut ping, &log).unwrap();
+        let story = shared.story().expect("host story state kept");
+        assert!(story.m && story.c && story.s);
+        assert_eq!(story.o, "Meet at the beach");
+        assert_eq!(story.sp, 7778);
+
+        // Client-originated story state is ignored.
+        let cli_story = relay_of(
+            "anon_client",
+            r#"{"t":"st","r":"client","m":false,"c":false,"o":"Fake"}"#,
+        );
+        handle(&shared, &cli_story, &mut players, &mut ping, &log).unwrap();
+        assert_eq!(shared.story().unwrap().o, "Meet at the beach");
+
+        let hit = relay_of(
+            "anon_client",
+            r#"{"t":"h","m":"0000000000001234","p":[1.0,2.0,3.0],"w":99,"dm":24,"k":0,"ms":true}"#,
+        );
+        handle(&shared, &hit, &mut players, &mut ping, &log).unwrap();
+        let hits = shared.take_hits_in();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "anon_client");
+        assert_eq!(hits[0].1.m, 0x1234);
+        assert_eq!(hits[0].1.dm, 24);
+        assert!(hits[0].1.ms);
     }
 }

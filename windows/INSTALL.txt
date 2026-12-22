@@ -25,6 +25,8 @@ Play together on the same network. No Internet, no account.
 
 Menu keys: arrows move, Enter picks or types, Esc closes, Ctrl+V pastes.
 F8 hides the status line; hold Alt for the player list.
+Story Co-op: F7 > STORY (allow TCP ports 7777 and 7778 on the host firewall).
+F9 toggles manual cutscene streaming (host); F10 rallies to host (client).
 
 No game on the PC that should host? Run ViceLAN-Server.exe there: it prints the
 address and a code, and every player joins it from the JOIN tab.

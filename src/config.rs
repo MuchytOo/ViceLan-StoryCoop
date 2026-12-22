@@ -25,6 +25,52 @@ impl Mode {
     }
 }
 
+/// Resolution, frame rate, and DCT quality preset for cutscene streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamQuality {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl StreamQuality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StreamQuality::Low => "low",
+            StreamQuality::Medium => "medium",
+            StreamQuality::High => "high",
+        }
+    }
+
+    pub fn parse(text: &str) -> StreamQuality {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "low" | "0" => StreamQuality::Low,
+            "high" | "2" => StreamQuality::High,
+            _ => StreamQuality::Medium,
+        }
+    }
+
+    pub fn step(self, delta: i32) -> StreamQuality {
+        let all = [StreamQuality::Low, StreamQuality::Medium, StreamQuality::High];
+        let at = all.iter().position(|&q| q == self).unwrap_or(1) as i32;
+        all[(at + delta).rem_euclid(all.len() as i32) as usize]
+    }
+
+    pub fn next(self) -> StreamQuality {
+        self.step(1)
+    }
+
+    /// `(width, height, fps, dct_quality)`.
+    pub fn params(self) -> (u32, u32, u32, u8) {
+        match self {
+            StreamQuality::Low => (640, 360, 20, 55),
+            StreamQuality::Medium => (800, 450, 24, 65),
+            StreamQuality::High => (960, 540, 25, 75),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// In a session: set by the menu's Host and Join, cleared by Leave.  A game
@@ -62,7 +108,7 @@ pub struct Config {
     pub entities: bool,
     /// How far around the host the replicated entities are, in metres.
     pub ent_radius: f32,
-    /// Neighbourhood packets per second (1..=10).
+    /// Neighbourhood packets per second (1..=15).
     pub ent_hz: u32,
     /// How many peds and vehicles the host hands out at most (1..=24).  Every
     /// one is a puppet the client makes, tasks and keeps: fewer is lighter.
@@ -107,6 +153,28 @@ pub struct Config {
     /// `2`: those, then the forced state held, the guided ways of the first
     /// runs, the carried double and the walk orders.
     pub legs_test: u8,
+    /// Enable Story Co-op mode (host drives story, client follows missions,
+    /// HUD objectives, blips, shared vehicles, and cutscene streaming).
+    pub story_coop: bool,
+    /// Maximum entities replicated during Story Co-op (4..=64).
+    pub story_ent_max: usize,
+    /// Automatically teleport client to host / board host vehicle after a cutscene
+    /// or when a mission starts far away.
+    pub story_auto_rally: bool,
+    /// Mute client's local game audio while watching the host's cutscene stream.
+    pub story_mute_client: bool,
+    /// Stream host cutscene video and audio to connected clients.
+    pub stream_cutscenes: bool,
+    /// Stream host mission dialogue audio while scripted conversations play.
+    pub stream_dialogue_audio: bool,
+    /// TCP port for the binary cutscene stream (`0`: `port + 1`, else `1024..=65535`).
+    pub stream_port: u16,
+    /// Resolution, frame rate, and DCT quality preset for cutscene streaming.
+    pub stream_quality: StreamQuality,
+    /// Key for the host to manually toggle cutscene streaming (`f9`).
+    pub cutscene_key: String,
+    /// Key for the client to rally to the host or board the host's car (`f10`).
+    pub rally_key: String,
 }
 
 impl Default for Config {
@@ -126,7 +194,7 @@ impl Default for Config {
             hud: true,
             players_key: "alt".into(),
             entities: true,
-            ent_radius: 80.0,
+            ent_radius: 110.0,
             ent_hz: 6,
             ent_max: 8,
             local_population: false,
@@ -135,6 +203,16 @@ impl Default for Config {
             in_air: true,
             gait: 1,
             legs_test: 0,
+            story_coop: true,
+            story_ent_max: 40,
+            story_auto_rally: true,
+            story_mute_client: true,
+            stream_cutscenes: true,
+            stream_dialogue_audio: true,
+            stream_port: 0,
+            stream_quality: StreamQuality::Medium,
+            cutscene_key: "f9".into(),
+            rally_key: "f10".into(),
         }
     }
 }
@@ -240,7 +318,7 @@ impl Config {
                 }
                 "ent_hz" => {
                     if let Ok(n) = value.parse::<u32>() {
-                        cfg.ent_hz = n.clamp(1, 10);
+                        cfg.ent_hz = n.clamp(1, 15);
                     }
                 }
                 "local_population" | "own_city" => {
@@ -266,10 +344,46 @@ impl Config {
                         cfg.legs_test = n.min(2);
                     }
                 }
+                "story_coop" | "story" => cfg.story_coop = on(value),
+                "story_ent_max" => {
+                    if let Ok(n) = value.parse::<usize>() {
+                        cfg.story_ent_max = n.clamp(4, 64);
+                    }
+                }
+                "story_auto_rally" | "auto_rally" => cfg.story_auto_rally = on(value),
+                "story_mute_client" | "mute_client" => cfg.story_mute_client = on(value),
+                "stream_cutscenes" => cfg.stream_cutscenes = on(value),
+                "stream_dialogue_audio" | "dialogue_audio" => cfg.stream_dialogue_audio = on(value),
+                "stream_port" => {
+                    if let Ok(n) = value.parse::<u16>() {
+                        cfg.stream_port = if n == 0 {
+                            0
+                        } else if n >= 1024 {
+                            n
+                        } else {
+                            0
+                        };
+                    }
+                }
+                "stream_quality" => cfg.stream_quality = StreamQuality::parse(value),
+                "cutscene_key" => cfg.cutscene_key = value.to_ascii_lowercase(),
+                "rally_key" => cfg.rally_key = value.to_ascii_lowercase(),
                 _ => {}
             }
         }
         cfg
+    }
+
+    /// TCP port used for the cutscene video/audio stream.
+    /// `0` selects `port + 1` (falling back to `7778` if `port == 65535`).
+    pub fn effective_stream_port(&self) -> u16 {
+        if self.stream_port >= 1024 {
+            self.stream_port
+        } else if self.port < 65535 {
+            self.port + 1
+        } else {
+            7778
+        }
     }
 
     /// The file written on first run, with every setting and what it does.
@@ -325,7 +439,7 @@ impl Config {
              entities={}\n\
              # How far around the host that neighbourhood is, in metres (20-300).\n\
              ent_radius={}\n\
-             # Neighbourhood packets per second (1-10).\n\
+             # Neighbourhood packets per second (1-15).\n\
              ent_hz={}\n\
              # At most this many peds and cars handed out (1-24): each one is a\n\
              # puppet the client makes and keeps, so fewer is lighter.\n\
@@ -370,6 +484,29 @@ impl Config {
              # gaits 12, 13, 3, 9, 0, 8, 10 and walk orders 1, 4, 5, 2, 6 after\n\
              # them.  Read when the game starts.\n\
              legs_test={}\n\
+             # ---- Story Co-op ----\n\
+             # 1: host drives missions/cutscenes/HUD objectives/blips; client\n\
+             # pauses local story flow and follows the host.\n\
+             story_coop={}\n\
+             # Most peds and vehicles shared during Story Co-op (4-64).\n\
+             story_ent_max={}\n\
+             # 1: teleport client next to host (or into host vehicle) after a\n\
+             # cutscene or when a mission starts far away.\n\
+             story_auto_rally={}\n\
+             # 1: mute the client's local game audio during the host's cutscene.\n\
+             story_mute_client={}\n\
+             # 1: stream host cutscene video and audio to clients.\n\
+             stream_cutscenes={}\n\
+             # 1: stream host mission dialogue audio during scripted speech.\n\
+             stream_dialogue_audio={}\n\
+             # TCP port for the cutscene stream (0: port+1, else 1024-65535).\n\
+             stream_port={}\n\
+             # Cutscene stream quality preset: low, medium or high.\n\
+             stream_quality={}\n\
+             # Host key to manually toggle cutscene streaming.\n\
+             cutscene_key={}\n\
+             # Client key to rally to the host or board the host's car.\n\
+             rally_key={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.mode.as_str(),
@@ -394,6 +531,16 @@ impl Config {
             c.gait,
             if c.in_air { 1 } else { 0 },
             c.legs_test,
+            if c.story_coop { 1 } else { 0 },
+            c.story_ent_max,
+            if c.story_auto_rally { 1 } else { 0 },
+            if c.story_mute_client { 1 } else { 0 },
+            if c.stream_cutscenes { 1 } else { 0 },
+            if c.stream_dialogue_audio { 1 } else { 0 },
+            c.stream_port,
+            c.stream_quality.as_str(),
+            c.cutscene_key,
+            c.rally_key,
         )
     }
 }
@@ -521,7 +668,7 @@ mod tests {
         assert_eq!(c.ent_hz, 1);
         let c = Config::parse("ent_radius=5\nent_hz=99\n");
         assert_eq!(c.ent_radius, 20.0);
-        assert_eq!(c.ent_hz, 10);
+        assert_eq!(c.ent_hz, 15);
         assert!(Config::default().entities);
         assert!(!Config::default().local_population); // the host's city, not two
         assert!(Config::parse("local_population=1\n").local_population);
@@ -602,6 +749,40 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(Config::parse(&cfg.to_text()), cfg);
+    }
+
+    #[test]
+    fn story_coop_settings_parse_clamp_and_round_trip() {
+        let defaults = Config::default();
+        assert!(defaults.story_coop);
+        assert_eq!(defaults.story_ent_max, 40);
+        assert_eq!(defaults.effective_stream_port(), 7778);
+        assert_eq!(defaults.stream_quality, StreamQuality::Medium);
+
+        let c = Config::parse(
+            "story_coop=0\nstory_ent_max=99\nstory_auto_rally=off\nstory_mute_client=0\n\
+             stream_cutscenes=0\nstream_dialogue_audio=off\nstream_port=9100\n\
+             stream_quality=high\ncutscene_key=F11\nrally_key=F12\n",
+        );
+        assert!(!c.story_coop);
+        assert_eq!(c.story_ent_max, 64);
+        assert!(!c.story_auto_rally);
+        assert!(!c.story_mute_client);
+        assert!(!c.stream_cutscenes);
+        assert!(!c.stream_dialogue_audio);
+        assert_eq!(c.stream_port, 9100);
+        assert_eq!(c.effective_stream_port(), 9100);
+        assert_eq!(c.stream_quality, StreamQuality::High);
+        assert_eq!(c.cutscene_key, "f11");
+        assert_eq!(c.rally_key, "f12");
+        assert_eq!(Config::parse(&c.to_text()), c);
+
+        let clamped = Config::parse("story_ent_max=1\nport=65535\nstream_port=80\nstream_quality=low\n");
+        assert_eq!(clamped.story_ent_max, 4);
+        assert_eq!(clamped.effective_stream_port(), 7778);
+        assert_eq!(clamped.stream_quality, StreamQuality::Low);
+        assert_eq!(StreamQuality::Low.step(-1), StreamQuality::High);
+        assert_eq!(StreamQuality::High.next(), StreamQuality::Low);
     }
 
     /// `settings.example.ini` is the file the mod writes on its first start.

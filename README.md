@@ -34,7 +34,7 @@ allow it on **Private** networks. Or, once, in an administrator PowerShell on th
 host:
 
 ```powershell
-New-NetFirewallRule -DisplayName "ViceLAN" -Direction Inbound -Protocol TCP -LocalPort 7777 -Action Allow -Profile Private
+New-NetFirewallRule -DisplayName "ViceLAN" -Direction Inbound -Protocol TCP -LocalPort 7777,7778 -Action Allow -Profile Private
 ```
 
 ## The menu
@@ -56,14 +56,52 @@ reads.
 |---|---|
 | **HOST** | Your name, port (7777), max players, lobby code (kept from one session to the next, so the others come back with the same code after a restart), **HOST A GAME**. While hosting: the address and code to share, the state of the lobby, **STOP HOSTING**. |
 | **JOIN** | Your name, the host's address (`192.168.1.20`; port 7777 is assumed), the lobby code, **JOIN**. While joined: the server, the state, **LEAVE THE LOBBY**. |
+| **STORY** | Story Co-op toggle, cutscene streaming, mission dialogue audio, stream quality (`low` / `medium` / `high`), auto-rally, mission entity budget (`4..48`), plus Host **Force cutscene stream (F9)** or Client **Rally to host (F10)** / **Board host vehicle**. |
 | **PLAYERS** | Who is in the lobby. |
 | **OPTIONS** | The status line, sharing the host's street, how many of its peds and cars are shared. |
 
 Typing works with any keyboard layout. On AZERTY the top row types digits
 without Shift and the `;.` key types the dot, so an address goes in as is.
 
-Outside the menu: **F8** hides the status line at the top of the screen, and
-holding **Alt** (`players_key`) shows who is in the lobby.
+Outside the menu: **F8** hides the status line at the top of the screen,
+holding **Alt** (`players_key`) shows who is in the lobby, **F9** toggles
+manual cutscene streaming on the host (`cutscene_key`), and **F10** rallies a
+client to the host or into a free passenger seat (`rally_key`).
+
+## Story Co-op
+
+Everything runs inside `ViceLAN.asi` with no external helper apps. Play over
+LAN or a direct VPN (Radmin VPN, ZeroTier, Tailscale):
+
+- **Authoritative host**: only the host's story flow advances. Clients pause
+  their own story flow automatically, mirror the host's HUD objective text and
+  color-coded mission markers (yellow vehicle, red hostile, green other, blue
+  host), prioritize mission entities (`story_ent_max`, default 40, up to 64, within 180 m),
+  ride inside the host's vehicle as passengers without evicting story NPCs, and
+  relay weapon damage (`h`) to the host so both players fight mission enemies
+  together.
+- **Cutscene & dialogue streaming**: uses a dedicated TCP stream on port
+  `7778` (`stream_port=0` means `port + 1`), separate from the 20 Hz gameplay
+  socket on `7777`. Pure-Rust codecs (`VLV1` DCT/delta video, `VA1` IMA-ADPCM
+  audio) keep bandwidth low.
+  - Host video capture tries `PrintWindow` (`PW_RENDERFULLCONTENT`) and falls
+    back to desktop `StretchBlt` if needed.
+  - Host audio capture tries **WASAPI Process Loopback** (Windows 10 20H1+/11)
+    scoped to the game process so Discord/voice chat is excluded; falls back to
+    system loopback if unavailable.
+  - Client cutscene display requires **ViceHook 0.14.2+**
+    (`createTextureFromPixels`, `setTexturePixels`, `drawImage`); older builds
+    show a fallback status banner while audio continues.
+  - During cutscenes (`story_mute_client=1`), only GTA VI's own local audio
+    session is muted on the client so the host's stream plays cleanly.
+
+> **En español**: todo corre dentro de `ViceLAN.asi` (sin apps externas), por
+> LAN o VPN (Radmin VPN / ZeroTier / Tailscale). El **host** lleva la historia,
+> las misiones y las cinemáticas; los clientes pausan su propio progreso,
+> reciben objetivos, marcadores, entidades de misión, asiento de copiloto y
+> daño cooperativo. Abre **F7 > STORY** para configurarlo; **F9** fuerza el
+> stream de cinemática en el host y **F10** reúne al cliente con el host. Abre
+> los puertos TCP **7777 y 7778** en el firewall de Windows.
 
 A game that was in a session when it closed goes back to it when it starts
 again: a host reopens its lobby under the same code, a client dials it again.
@@ -194,6 +232,8 @@ packet to packet; their legs get a walk task ([`src/legs.rs`](src/legs.rs)).
 | [`src/config.rs`](src/config.rs), [`src/live.rs`](src/live.rs) | the settings file, re-read while the game runs |
 | [`src/entities.rs`](src/entities.rs) | the host's street on the wire, matched to the client's puppets |
 | [`src/legs.rs`](src/legs.rs), [`src/glide.rs`](src/glide.rs), [`src/model.rs`](src/model.rs) | walking, interpolation, model keys |
+| [`src/story.rs`](src/story.rs), [`src/codec.rs`](src/codec.rs), [`src/stream.rs`](src/stream.rs) | Story Co-op state machine, pure-Rust video/audio codecs (`VLV1`/`VA1`), binary TCP media server/client |
+| [`src/capture.rs`](src/capture.rs), [`src/audio.rs`](src/audio.rs) | Windows game-window capture and WASAPI loopback/playback/session mute |
 
 The network thread never calls a native and the script fiber never blocks: the
 fiber writes the local player into `Shared` once a frame and reads the others
@@ -240,6 +280,11 @@ ViceHook. Pas d'Internet, pas de compte.
 Touches du menu : flèches pour se déplacer, Entrée pour choisir ou taper,
 Échap pour fermer, Ctrl+V pour coller. La saisie marche en AZERTY. **F8** cache
 la barre d'état, **Alt** maintenu affiche les joueurs.
+
+**Mode Histoire Coop** : **F7 > STORY** (TCP **7777 et 7778** ouverts sur
+l'hôte). **F9** force la diffusion d'une cinématique (hôte) ; **F10** rejoint
+l'hôte ou monte en passager (client). Nécessite **ViceHook 0.14.2+** pour
+l'affichage vidéo et Windows 10 20H1+ pour la capture audio du jeu seul.
 
 Si un PC rame : **F7 > OPTIONS**, baisser « Peds and cars shared » ou couper
 « Share the host's street ». En cas de souci, voir

@@ -207,6 +207,45 @@ pub struct Ride {
     /// Which way it points, in radians.
     #[serde(default)]
     pub h: f32,
+    /// Seat index (`-1` driver, `0+` passenger).
+    #[serde(default)]
+    pub st: i32,
+    /// Maximum passenger seats reported for this vehicle.
+    #[serde(default)]
+    pub mp: i32,
+    /// True when this player is riding as a passenger inside the host's car.
+    #[serde(default)]
+    pub rd: bool,
+    /// Vehicle 3D rotation (pitch, roll, yaw in degrees).
+    #[serde(default)]
+    pub rot: [f32; 3],
+    /// True when the vehicle siren is active.
+    #[serde(default)]
+    pub sr: bool,
+    /// Vehicle engine health (`-100..=1000`, defaults to `1000` for legacy packets).
+    #[serde(default = "default_engine_health")]
+    pub eh: i16,
+}
+
+fn default_engine_health() -> i16 {
+    1000
+}
+
+impl Ride {
+    pub fn driver(m: u64, p: [f32; 3], h: f32, mp: i32) -> Ride {
+        Ride { m, p, h, st: -1, mp, rd: false, rot: [0.0; 3], sr: false, eh: 1000 }
+    }
+
+    pub fn passenger(m: u64, p: [f32; 3], h: f32, seat: i32, mp: i32) -> Ride {
+        Ride { m, p, h, st: seat.max(0), mp, rd: true, rot: [0.0; 3], sr: false, eh: 1000 }
+    }
+
+    pub fn with_motion(mut self, rot: [f32; 3], sr: bool, eh: i16) -> Ride {
+        self.rot = rot;
+        self.sr = sr;
+        self.eh = eh;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -331,14 +370,19 @@ mod tests {
     fn a_model_key_crosses_the_relay_as_text() {
         // The relay rounds a big JSON number through a double; a hex string is
         // the same key on both sides.
-        let car = Ride { m: 0x4892_BE1F_9E76_DE37, p: [1.0, 2.0, 3.0], h: 0.5 };
+        let car = Ride::driver(0x4892_BE1F_9E76_DE37, [1.0, 2.0, 3.0], 0.5, 3);
         let text = serde_json::to_string(&car).unwrap();
         assert!(text.contains("\"m\":\"4892BE1F9E76DE37\""), "{text}");
         let back: Ride = serde_json::from_str(&text).unwrap();
         assert_eq!(back.m, 0x4892_BE1F_9E76_DE37);
+        assert_eq!(back.st, -1);
+        assert_eq!(back.mp, 3);
+        assert!(!back.rd);
         // An older peer's number, and a 0x-prefixed one, are both understood.
         let old: Ride = serde_json::from_str(r#"{"m":4892,"p":[0.0,0.0,0.0],"h":0.0}"#).unwrap();
         assert_eq!(old.m, 4892);
+        assert!(!old.rd);
+        assert_eq!(old.st, 0);
         let hex: Ride =
             serde_json::from_str(r#"{"m":"0x4892BE1F9E76DE37","p":[0.0,0.0,0.0],"h":0.0}"#)
                 .unwrap();
@@ -347,10 +391,20 @@ mod tests {
 
     #[test]
     fn a_packet_carries_the_car_the_player_is_in() {
-        let car = Ride { m: 0x1234, p: [1.0, 2.0, 3.0], h: 0.5 };
+        let car = Ride::passenger(0x1234, [1.0, 2.0, 3.0], 0.5, 1, 3)
+            .with_motion([2.5, -1.0, 120.0], true, 650);
         let s = State::alive("a", [1.0, 2.0, 3.0], 0.5, 200, true).with_ride(car);
         let back: State = serde_json::from_value(s.value()).unwrap();
         assert_eq!(back.ride(), Some(car));
+        assert!(back.ride().unwrap().rd);
+        assert_eq!(back.ride().unwrap().st, 1);
+        assert!(back.ride().unwrap().sr);
+        assert_eq!(back.ride().unwrap().eh, 650);
+        assert_eq!(back.ride().unwrap().rot, [2.5, -1.0, 120.0]);
+        let legacy: Ride = serde_json::from_str(r#"{"m":"0000000000001234","p":[0,0,0],"h":0.0}"#).unwrap();
+        assert_eq!(legacy.rot, [0.0; 3]);
+        assert!(!legacy.sr);
+        assert_eq!(legacy.eh, 1000);
         // On foot there is no car, and nothing is spent saying so.
         let foot = State::alive("a", [0.0; 3], 0.0, 200, true);
         assert!(!foot.value().as_object().unwrap().contains_key("v"));

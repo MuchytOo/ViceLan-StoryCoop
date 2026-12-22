@@ -14,6 +14,19 @@ pub const PED: u8 = 0;
 /// A vehicle.
 pub const VEHICLE: u8 = 1;
 
+/// Entity disposition for Story Co-op map blips.
+pub const DISP_NEUTRAL: u8 = 0;
+pub const DISP_HOSTILE: u8 = 1;
+pub const DISP_FRIENDLY: u8 = 2;
+
+/// Compact entity state bitflags sent alongside [`Seen`].
+pub const FL_DEAD: u8 = 1 << 0;
+pub const FL_SHOOTING: u8 = 1 << 1;
+pub const FL_HAS_DRIVER: u8 = 1 << 2;
+pub const FL_SIREN: u8 = 1 << 3;
+pub const FL_ON_FIRE: u8 = 1 << 4;
+pub const FL_RAGDOLL: u8 = 1 << 5;
+
 /// One entity of the host's world, as it goes on the wire.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Seen {
@@ -36,15 +49,64 @@ pub struct Seen {
     /// does; `0` for a vehicle.
     #[serde(default)]
     pub hp: i32,
+    /// True if owned by a story script / mission (`IS_ENTITY_A_MISSION_ENTITY`
+    /// or population type 7).
+    #[serde(default)]
+    pub ms: bool,
+    /// Disposition: [`DISP_NEUTRAL`], [`DISP_HOSTILE`], or [`DISP_FRIENDLY`].
+    #[serde(default)]
+    pub hd: u8,
+    /// Bitflags (`FL_*`) for death, gunfire, driver presence, siren, fire, and ragdoll.
+    #[serde(default)]
+    pub fl: u8,
+    /// Vehicle engine health (`-100..=1000`, defaults to `1000` for healthy/legacy vehicles; `0` when ped).
+    #[serde(default = "default_engine_health")]
+    pub eh: i16,
+    /// Vehicle 3D rotation (pitch, roll, yaw in degrees).
+    #[serde(default)]
+    pub rot: [f32; 3],
+    /// Model key of a vehicle's driver (`0` when empty or ped).
+    #[serde(default, with = "crate::proto::u64hex")]
+    pub dm: u64,
+}
+
+fn default_engine_health() -> i16 {
+    1000
 }
 
 impl Seen {
     pub fn ped(m: u64, p: [f32; 3], h: f32) -> Seen {
-        Seen { m, p, h, k: PED, w: 0, hp: 0 }
+        Seen {
+            m,
+            p,
+            h,
+            k: PED,
+            w: 0,
+            hp: 0,
+            ms: false,
+            hd: DISP_NEUTRAL,
+            fl: 0,
+            eh: 0,
+            rot: [0.0; 3],
+            dm: 0,
+        }
     }
 
     pub fn vehicle(m: u64, p: [f32; 3], h: f32) -> Seen {
-        Seen { m, p, h, k: VEHICLE, w: 0, hp: 0 }
+        Seen {
+            m,
+            p,
+            h,
+            k: VEHICLE,
+            w: 0,
+            hp: 0,
+            ms: false,
+            hd: DISP_NEUTRAL,
+            fl: 0,
+            eh: 1000,
+            rot: [0.0; 3],
+            dm: 0,
+        }
     }
 
     /// A ped that carries `w` and has `hp` health.
@@ -54,15 +116,33 @@ impl Seen {
         self
     }
 
+    /// Marks whether this entity belongs to a mission and its combat disposition.
+    pub fn mission(mut self, is_mission: bool, disp: u8) -> Seen {
+        self.ms = is_mission;
+        self.hd = disp;
+        self
+    }
+
     /// The model the puppet needs in memory.
     pub fn model(&self) -> u64 {
         self.m
     }
 }
 
-/// How far a snapshot entry may be from the puppet it claims, in metres: no
-/// entity travels further than this between two packets.
+/// Orders entities so mission entities always beat closer ambient traffic,
+/// breaking ties by distance from `origin`, then truncates to `max`.
+pub fn prioritize(list: &mut Vec<Seen>, origin: [f32; 3], max: usize) {
+    list.sort_by(|a, b| {
+        b.ms.cmp(&a.ms)
+            .then_with(|| apart(origin, a.p).total_cmp(&apart(origin, b.p)))
+    });
+    list.truncate(max);
+}
+
+/// How far a pedestrian snapshot entry may be from the puppet it claims, in metres.
 pub const MATCH_RANGE: f32 = 14.0;
+/// How far a fast-moving vehicle snapshot entry may be from its puppet, in metres.
+pub const MATCH_RANGE_VEHICLE: f32 = 36.0;
 
 /// How many packets an entity may be missing before its puppet is deleted.
 pub const MISSES: u8 = 3;
@@ -128,22 +208,28 @@ impl Tracker {
         let mut changes = Vec::new();
         let mut claimed = vec![false; self.slots.len()];
         for want in list {
-            let mut best: Option<(usize, f32)> = None;
+            let range = if want.k == VEHICLE { MATCH_RANGE_VEHICLE } else { MATCH_RANGE };
+            let mut best: Option<(usize, bool, f32)> = None;
             for (at, slot) in self.slots.iter().enumerate() {
                 let Some(slot) = slot else { continue };
                 if claimed[at] || slot.seen.k != want.k || slot.seen.m != want.m {
                     continue;
                 }
                 let d = apart(slot.seen.p, want.p);
-                if d > MATCH_RANGE {
+                if d > range {
                     continue;
                 }
-                if best.is_none_or(|(_, best_d)| d < best_d) {
-                    best = Some((at, d));
+                let ms_match = slot.seen.ms == want.ms;
+                let better = match best {
+                    None => true,
+                    Some((_, best_ms, best_d)) => (ms_match && !best_ms) || (ms_match == best_ms && d < best_d),
+                };
+                if better {
+                    best = Some((at, ms_match, d));
                 }
             }
             match best {
-                Some((at, _)) => {
+                Some((at, _, _)) => {
                     claimed[at] = true;
                     if let Some(slot) = self.slots[at].as_mut() {
                         slot.seen = *want;
@@ -299,5 +385,62 @@ mod tests {
         assert_eq!(back.m, MAN);
         assert_eq!(back.k, PED);
         assert_eq!(Seen::vehicle(CAR, [0.0; 3], 0.0).w, 0);
+    }
+
+    #[test]
+    fn mission_entities_always_win_priority_and_legacy_json_still_reads() {
+        let legacy = r#"{"m":"0000000000AA0001","p":[1,2,3],"h":0.5,"k":0}"#;
+        let parsed: Seen = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.ms);
+        assert_eq!(parsed.hd, DISP_NEUTRAL);
+
+        let mut list = vec![
+            Seen::ped(MAN, [1.0, 0.0, 0.0], 0.0),
+            Seen::ped(MAN, [2.0, 0.0, 0.0], 0.0),
+            Seen::ped(0xBB_0001, [50.0, 0.0, 0.0], 0.0).mission(true, DISP_HOSTILE),
+            Seen::vehicle(CAR, [30.0, 0.0, 0.0], 0.0).mission(true, DISP_NEUTRAL),
+        ];
+        prioritize(&mut list, [0.0, 0.0, 0.0], 2);
+        assert_eq!(list.len(), 2);
+        assert!(list[0].ms && list[0].k == VEHICLE);
+        assert!(list[1].ms && list[1].hd == DISP_HOSTILE);
+    }
+
+    #[test]
+    fn vehicle_tracking_uses_wider_range_and_preserves_mission_identity() {
+        // Vehicle moves 25 m between snapshots: stays matched because MATCH_RANGE_VEHICLE = 36 m.
+        let mut t = Tracker::new();
+        assert_eq!(t.step(&[Seen::vehicle(CAR, [0.0, 0.0, 0.0], 0.0)]), vec![Change::Born(0)]);
+        assert_eq!(t.step(&[Seen::vehicle(CAR, [25.0, 0.0, 0.0], 0.1)]), vec![Change::Moved(0)]);
+        assert_eq!(t.len(), 1);
+
+        // Ped moving 25 m still starts a new slot (> MATCH_RANGE = 14 m).
+        let mut tp = Tracker::new();
+        assert_eq!(tp.step(&[Seen::ped(MAN, [0.0, 0.0, 0.0], 0.0)]), vec![Change::Born(0)]);
+        assert_eq!(tp.step(&[Seen::ped(MAN, [25.0, 0.0, 0.0], 0.0)]), vec![Change::Born(1)]);
+
+        // Mission entity matches its own mission slot even if an ambient one of the same model is closer.
+        let mut tm = Tracker::new();
+        tm.step(&[
+            Seen::vehicle(CAR, [0.0, 0.0, 0.0], 0.0).mission(false, DISP_NEUTRAL),
+            Seen::vehicle(CAR, [6.0, 0.0, 0.0], 0.0).mission(true, DISP_NEUTRAL),
+        ]);
+        let changes = tm.step(&[Seen::vehicle(CAR, [1.5, 0.0, 0.0], 0.0).mission(true, DISP_NEUTRAL)]);
+        assert_eq!(changes, vec![Change::Moved(1)]);
+
+        // New fields round-trip and legacy JSON still deserializes cleanly.
+        let mut rich = Seen::vehicle(CAR, [1.0, 2.0, 3.0], 0.5).mission(true, DISP_HOSTILE);
+        rich.fl = FL_HAS_DRIVER | FL_SIREN | FL_ON_FIRE;
+        rich.eh = 320;
+        rich.rot = [1.5, -2.5, 90.0];
+        rich.dm = 0xABCD_1234_5678_90EF;
+        let text = serde_json::to_string(&rich).unwrap();
+        let back: Seen = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, rich);
+        let legacy: Seen = serde_json::from_str(r#"{"m":"0000000000CA0001","p":[0,0,0],"h":0.0,"k":1}"#).unwrap();
+        assert_eq!(legacy.fl, 0);
+        assert_eq!(legacy.eh, 1000);
+        assert_eq!(legacy.rot, [0.0; 3]);
+        assert_eq!(legacy.dm, 0);
     }
 }
