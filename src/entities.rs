@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub const PED: u8 = 0;
 /// A vehicle.
 pub const VEHICLE: u8 = 1;
+/// A mission object / prop.
+pub const OBJECT: u8 = 2;
 
 /// Entity disposition for Story Co-op map blips.
 pub const DISP_NEUTRAL: u8 = 0;
@@ -59,15 +61,24 @@ pub struct Seen {
     /// Bitflags (`FL_*`) for death, gunfire, driver presence, siren, fire, and ragdoll.
     #[serde(default)]
     pub fl: u8,
-    /// Vehicle engine health (`-100..=1000`, defaults to `1000` for healthy/legacy vehicles; `0` when ped).
+    /// Vehicle engine health (`-100..=1000`, defaults to `1000` for healthy/legacy vehicles; `0` when ped/object).
     #[serde(default = "default_engine_health")]
     pub eh: i16,
-    /// Vehicle 3D rotation (pitch, roll, yaw in degrees).
+    /// Vehicle/object 3D rotation (pitch, roll, yaw in degrees).
     #[serde(default)]
     pub rot: [f32; 3],
-    /// Model key of a vehicle's driver (`0` when empty or ped).
+    /// Model key of a vehicle's driver (`0` when empty or ped/object).
     #[serde(default, with = "crate::proto::u64hex")]
     pub dm: u64,
+    /// Burst tyres bitmask (wheels `0..6`).
+    #[serde(default)]
+    pub ty: u8,
+    /// Fully open doors bitmask (doors `0..6`).
+    #[serde(default)]
+    pub dr: u8,
+    /// Broken/detached doors bitmask (doors `0..6`).
+    #[serde(default)]
+    pub db: u8,
 }
 
 fn default_engine_health() -> i16 {
@@ -89,6 +100,9 @@ impl Seen {
             eh: 0,
             rot: [0.0; 3],
             dm: 0,
+            ty: 0,
+            dr: 0,
+            db: 0,
         }
     }
 
@@ -106,6 +120,29 @@ impl Seen {
             eh: 1000,
             rot: [0.0; 3],
             dm: 0,
+            ty: 0,
+            dr: 0,
+            db: 0,
+        }
+    }
+
+    pub fn object(m: u64, p: [f32; 3], h: f32, rot: [f32; 3]) -> Seen {
+        Seen {
+            m,
+            p,
+            h,
+            k: OBJECT,
+            w: 0,
+            hp: 0,
+            ms: true,
+            hd: DISP_NEUTRAL,
+            fl: 0,
+            eh: 0,
+            rot,
+            dm: 0,
+            ty: 0,
+            dr: 0,
+            db: 0,
         }
     }
 
@@ -129,12 +166,35 @@ impl Seen {
     }
 }
 
-/// Orders entities so mission entities always beat closer ambient traffic,
-/// breaking ties by distance from `origin`, then truncates to `max`.
+/// Maximum number of mission objects kept so props never starve combat NPCs/vehicles.
+const MAX_MISSION_OBJECTS: usize = 8;
+
+/// Orders entities so mission NPCs/vehicles come first, then up to 8 mission
+/// objects, then ambient traffic/peds by distance from `origin`, truncated to `max`.
 pub fn prioritize(list: &mut Vec<Seen>, origin: [f32; 3], max: usize) {
     list.sort_by(|a, b| {
-        b.ms.cmp(&a.ms)
+        let rank = |s: &Seen| -> u8 {
+            if s.ms && s.k != OBJECT {
+                0
+            } else if s.ms && s.k == OBJECT {
+                1
+            } else {
+                2
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
             .then_with(|| apart(origin, a.p).total_cmp(&apart(origin, b.p)))
+    });
+    let mut objs = 0usize;
+    list.retain(|s| {
+        if s.k == OBJECT {
+            if objs >= MAX_MISSION_OBJECTS {
+                return false;
+            }
+            objs += 1;
+        }
+        true
     });
     list.truncate(max);
 }
@@ -442,5 +502,32 @@ mod tests {
         assert_eq!(legacy.eh, 1000);
         assert_eq!(legacy.rot, [0.0; 3]);
         assert_eq!(legacy.dm, 0);
+        assert_eq!((legacy.ty, legacy.dr, legacy.db), (0, 0, 0));
+    }
+
+    #[test]
+    fn objects_and_vehicle_damage_masks_round_trip_and_cap() {
+        let mut car = Seen::vehicle(CAR, [1.0, 2.0, 3.0], 0.5);
+        car.ty = 0b00101;
+        car.dr = 0b00010;
+        car.db = 0b01000;
+        let back: Seen = serde_json::from_str(&serde_json::to_string(&car).unwrap()).unwrap();
+        assert_eq!((back.ty, back.dr, back.db), (0b00101, 0b00010, 0b01000));
+
+        let obj = Seen::object(0xABCD_0001, [5.0, 6.0, 7.0], 1.0, [0.0, 1.5, 45.0]);
+        assert_eq!(obj.k, OBJECT);
+        assert!(obj.ms);
+        let obj_back: Seen = serde_json::from_str(&serde_json::to_string(&obj).unwrap()).unwrap();
+        assert_eq!(obj_back, obj);
+
+        let mut list = vec![Seen::ped(MAN, [0.5, 0.0, 0.0], 0.0)];
+        list.push(Seen::ped(0xBB_0001, [50.0, 0.0, 0.0], 0.0).mission(true, DISP_HOSTILE));
+        for i in 0..12u64 {
+            list.push(Seen::object(0xCC_0000 + i, [1.0 + i as f32, 0.0, 0.0], 0.0, [0.0; 3]));
+        }
+        prioritize(&mut list, [0.0; 3], 20);
+        assert_eq!(list[0].m, 0xBB_0001);
+        assert_eq!(list.iter().filter(|s| s.k == OBJECT).count(), 8);
+        assert_eq!(list.last().unwrap().m, MAN);
     }
 }

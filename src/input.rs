@@ -77,6 +77,11 @@ pub fn set_capture(on: bool) {
     }
 }
 
+/// True while the menu owns keyboard input.
+pub fn capturing() -> bool {
+    CAPTURE.load(Ordering::Relaxed)
+}
+
 /// Everything typed since the last call, oldest first.
 pub fn take() -> Vec<Input> {
     QUEUE.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()

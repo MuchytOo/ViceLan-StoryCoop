@@ -25,9 +25,12 @@ Play together on the same network. No Internet, no account.
 
 Menu keys: arrows move, Enter picks or types, Esc closes, Ctrl+V pastes.
 Defaults avoid VODKA's F5-F10 hotkeys (all remappable in settings.ini):
-F3 hides the status line; hold Alt for the player list.
+F3 hides the status line; hold Alt for the player list; B drops a tactical ping.
 Story Co-op: F2 > STORY (allow TCP ports 7777 and 7778 on the host firewall).
 End toggles manual cutscene streaming (host); F12 rallies to host (client).
+Revive downed teammate: E / A (Backspace to give up during bleedout).
+Controller (Xbox/PS): LB+DPad Left opens menu, LB+DPad Up cutscene/rally,
+LB+DPad Down pings. Inside menu: DPad move, LB/RB tabs, A/Cross ok, B/Circle back.
 
 No game on the PC that should host? Run ViceLAN-Server.exe there: it prints the
 address and a code, and every player joins it from the JOIN tab.

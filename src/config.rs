@@ -64,9 +64,9 @@ impl StreamQuality {
     /// `(width, height, fps, dct_quality)`.
     pub fn params(self) -> (u32, u32, u32, u8) {
         match self {
-            StreamQuality::Low => (640, 360, 20, 55),
-            StreamQuality::Medium => (800, 450, 24, 65),
-            StreamQuality::High => (960, 540, 25, 75),
+            StreamQuality::Low => (640, 360, 24, 55),
+            StreamQuality::Medium => (800, 450, 30, 65),
+            StreamQuality::High => (960, 540, 40, 75),
         }
     }
 }
@@ -177,6 +177,18 @@ pub struct Config {
     pub cutscene_key: String,
     /// Key for the client to rally to the host or board the host's car (`f12`).
     pub rally_key: String,
+    /// Auto-pair client as the complementary protagonist (Jason/Lucia) and sync outfits.
+    pub story_auto_partner: bool,
+    /// Enable co-op downed/revive bleedout system instead of instant death.
+    pub story_revive: bool,
+    /// Share host mission cash rewards and held weapon/ammo with clients.
+    pub story_share_rewards: bool,
+    /// Draw 3D nametags, health bars, and tactical pings in world space.
+    pub story_nametags: bool,
+    /// Replicate nearby mission objects/props from the host (up to 8).
+    pub story_sync_props: bool,
+    /// Key to drop a tactical world ping (`b` default).
+    pub ping_key: String,
 }
 
 impl Default for Config {
@@ -216,6 +228,12 @@ impl Default for Config {
             stream_quality: StreamQuality::Medium,
             cutscene_key: "end".into(),
             rally_key: "f12".into(),
+            story_auto_partner: true,
+            story_revive: true,
+            story_share_rewards: true,
+            story_nametags: true,
+            story_sync_props: true,
+            ping_key: "b".into(),
         }
     }
 }
@@ -372,6 +390,12 @@ impl Config {
                 "stream_quality" => cfg.stream_quality = StreamQuality::parse(value),
                 "cutscene_key" => cfg.cutscene_key = value.to_ascii_lowercase(),
                 "rally_key" => cfg.rally_key = value.to_ascii_lowercase(),
+                "story_auto_partner" | "auto_partner" => cfg.story_auto_partner = on(value),
+                "story_revive" | "revive" => cfg.story_revive = on(value),
+                "story_share_rewards" | "share_rewards" => cfg.story_share_rewards = on(value),
+                "story_nametags" | "nametags" => cfg.story_nametags = on(value),
+                "story_sync_props" | "sync_props" => cfg.story_sync_props = on(value),
+                "ping_key" => cfg.ping_key = value.to_ascii_lowercase(),
                 _ => {}
             }
         }
@@ -514,6 +538,18 @@ impl Config {
              cutscene_key={}\n\
              # Client key to rally to the host or board the host's car.\n\
              rally_key={}\n\
+             # 1: auto-pair client as Jason/Lucia partner and sync outfits.\n\
+             story_auto_partner={}\n\
+             # 1: co-op downed/revive bleedout system instead of instant death.\n\
+             story_revive={}\n\
+             # 1: share host mission cash rewards and held weapon/ammo.\n\
+             story_share_rewards={}\n\
+             # 1: draw 3D nametags, health bars, and tactical pings.\n\
+             story_nametags={}\n\
+             # 1: replicate nearby mission objects/props from the host (max 8).\n\
+             story_sync_props={}\n\
+             # Key to drop a tactical world ping.\n\
+             ping_key={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.mode.as_str(),
@@ -549,6 +585,12 @@ impl Config {
             c.stream_quality.as_str(),
             c.cutscene_key,
             c.rally_key,
+            if c.story_auto_partner { 1 } else { 0 },
+            if c.story_revive { 1 } else { 0 },
+            if c.story_share_rewards { 1 } else { 0 },
+            if c.story_nametags { 1 } else { 0 },
+            if c.story_sync_props { 1 } else { 0 },
+            c.ping_key,
         )
     }
 }
@@ -767,11 +809,19 @@ mod tests {
         assert_eq!(defaults.story_ent_max, 40);
         assert_eq!(defaults.effective_stream_port(), 7778);
         assert_eq!(defaults.stream_quality, StreamQuality::Medium);
+        assert!(defaults.story_auto_partner);
+        assert!(defaults.story_revive);
+        assert!(defaults.story_share_rewards);
+        assert!(defaults.story_nametags);
+        assert!(defaults.story_sync_props);
+        assert_eq!(defaults.ping_key, "b");
 
         let c = Config::parse(
             "hud_key=F1\nstory_coop=0\nstory_ent_max=99\nstory_auto_rally=off\nstory_mute_client=0\n\
              stream_cutscenes=0\nstream_dialogue_audio=off\nstream_port=9100\n\
-             stream_quality=high\ncutscene_key=F11\nrally_key=F12\n",
+             stream_quality=high\ncutscene_key=F11\nrally_key=F12\n\
+             story_auto_partner=0\nstory_revive=off\nstory_share_rewards=0\n\
+             story_nametags=off\nstory_sync_props=0\nping_key=G\n",
         );
         assert_eq!(c.hud_key, "f1");
         assert!(!c.story_coop);
@@ -785,6 +835,12 @@ mod tests {
         assert_eq!(c.stream_quality, StreamQuality::High);
         assert_eq!(c.cutscene_key, "f11");
         assert_eq!(c.rally_key, "f12");
+        assert!(!c.story_auto_partner);
+        assert!(!c.story_revive);
+        assert!(!c.story_share_rewards);
+        assert!(!c.story_nametags);
+        assert!(!c.story_sync_props);
+        assert_eq!(c.ping_key, "g");
         assert_eq!(Config::parse(&c.to_text()), c);
 
         let clamped = Config::parse("story_ent_max=1\nport=65535\nstream_port=80\nstream_quality=low\n");

@@ -225,19 +225,38 @@ pub struct Ride {
     /// Vehicle engine health (`-100..=1000`, defaults to `1000` for legacy packets).
     #[serde(default = "default_engine_health")]
     pub eh: i16,
+    /// Burst tyres bitmask (wheels `0..6`).
+    #[serde(default)]
+    pub ty: u8,
+    /// Fully open doors bitmask (doors `0..6`).
+    #[serde(default)]
+    pub dr: u8,
+    /// Broken/detached doors bitmask (doors `0..6`).
+    #[serde(default)]
+    pub db: u8,
+    /// Active car radio station hash (`0` when off/unknown).
+    #[serde(default)]
+    pub rs: u32,
 }
 
 fn default_engine_health() -> i16 {
     1000
 }
 
+/// Player combat/downed bitflags carried in [`State::pf`].
+pub const PF_DOWNED: u8 = 1 << 0;
+pub const PF_CROUCH: u8 = 1 << 1;
+pub const PF_COVER: u8 = 1 << 2;
+pub const PF_RELOAD: u8 = 1 << 3;
+pub const PF_AIMING: u8 = 1 << 4;
+
 impl Ride {
     pub fn driver(m: u64, p: [f32; 3], h: f32, mp: i32) -> Ride {
-        Ride { m, p, h, st: -1, mp, rd: false, rot: [0.0; 3], sr: false, eh: 1000 }
+        Ride { m, p, h, st: -1, mp, rd: false, rot: [0.0; 3], sr: false, eh: 1000, ty: 0, dr: 0, db: 0, rs: 0 }
     }
 
     pub fn passenger(m: u64, p: [f32; 3], h: f32, seat: i32, mp: i32) -> Ride {
-        Ride { m, p, h, st: seat.max(0), mp, rd: true, rot: [0.0; 3], sr: false, eh: 1000 }
+        Ride { m, p, h, st: seat.max(0), mp, rd: true, rot: [0.0; 3], sr: false, eh: 1000, ty: 0, dr: 0, db: 0, rs: 0 }
     }
 
     pub fn with_motion(mut self, rot: [f32; 3], sr: bool, eh: i16) -> Ride {
@@ -246,6 +265,40 @@ impl Ride {
         self.eh = eh;
         self
     }
+
+    pub fn with_details(mut self, ty: u8, dr: u8, db: u8, rs: u32) -> Ride {
+        self.ty = ty;
+        self.dr = dr;
+        self.db = db;
+        self.rs = rs;
+        self
+    }
+}
+
+/// Encodes a 12-byte ViceHook `VhWornKey::key` as a 24-character uppercase hex string.
+pub fn encode_worn_key(key: &[u8; 12]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(24);
+    for &b in key {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Decodes a 24-character hex string back into a 12-byte ViceHook `VhWornKey::key`.
+pub fn decode_worn_key(text: &str) -> Option<[u8; 12]> {
+    let s = text.trim();
+    if s.len() != 24 || !s.is_ascii() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 12];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = std::str::from_utf8(&bytes[i * 2..i * 2 + 2]).ok()?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -275,10 +328,26 @@ pub struct State {
     /// (hex text, like a car's key); left out when unknown.
     #[serde(default, with = "u64hex", skip_serializing_if = "is_zero")]
     pub pm: u64,
+    /// Player combat/downed flags (`PF_*`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub pf: u8,
+    /// Vehicle license plate (throttled, empty when unchanged/on foot).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pl: String,
+    /// Vehicle installed part IDs (throttled, empty when unchanged/on foot).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vp: Vec<u32>,
+    /// Ped outfit piece keys encoded as 24-char uppercase hex (throttled).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of: Vec<String>,
 }
 
 fn is_zero(key: &u64) -> bool {
     *key == 0
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 impl State {
@@ -405,9 +474,35 @@ mod tests {
         assert_eq!(legacy.rot, [0.0; 3]);
         assert!(!legacy.sr);
         assert_eq!(legacy.eh, 1000);
+        assert_eq!((legacy.ty, legacy.dr, legacy.db, legacy.rs), (0, 0, 0, 0));
         // On foot there is no car, and nothing is spent saying so.
         let foot = State::alive("a", [0.0; 3], 0.0, 200, true);
-        assert!(!foot.value().as_object().unwrap().contains_key("v"));
+        let obj = foot.value();
+        let map = obj.as_object().unwrap();
+        assert!(!map.contains_key("v"));
+        assert!(!map.contains_key("pf"));
+        assert!(!map.contains_key("pl"));
+        assert!(!map.contains_key("vp"));
+        assert!(!map.contains_key("of"));
+        // Extended ride details & worn-key hex encoding.
+        let key = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0xFF];
+        let hex = encode_worn_key(&key);
+        assert_eq!(hex, "123456789ABCDEF0112233FF");
+        assert_eq!(decode_worn_key(&hex), Some(key));
+        assert_eq!(decode_worn_key("short"), None);
+        let mut rich = State::alive("a", [1.0, 2.0, 3.0], 0.5, 200, true)
+            .with_ride(car.with_details(0b0101, 0b0010, 0b1000, 0xCAFE_1234));
+        rich.pf = PF_DOWNED | PF_CROUCH;
+        rich.pl = "VC1  99A".into();
+        rich.vp = vec![0x1111, 0x2222];
+        rich.of = vec![hex];
+        let rich_back: State = serde_json::from_value(rich.value()).unwrap();
+        assert_eq!(rich_back.pf, PF_DOWNED | PF_CROUCH);
+        assert_eq!(rich_back.pl, "VC1  99A");
+        assert_eq!(rich_back.vp, vec![0x1111, 0x2222]);
+        assert_eq!(rich_back.of.len(), 1);
+        let r_back = rich_back.ride().unwrap();
+        assert_eq!((r_back.ty, r_back.dr, r_back.db, r_back.rs), (0b0101, 0b0010, 0b1000, 0xCAFE_1234));
     }
 
     #[test]

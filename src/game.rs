@@ -24,9 +24,12 @@ use crate::live::Live;
 use crate::menu::{Action, Draw, Menu, View};
 use crate::model;
 use crate::net;
-use crate::proto::{Gun, Ride, Shot, World};
+use crate::proto::{Gun, PF_AIMING, PF_COVER, PF_CROUCH, PF_DOWNED, PF_RELOAD, Ride, Shot, World};
 use crate::share::{Command, Local, Peer, Shared, Status};
-use crate::story::{self, CutsceneDetector, Hit, HostRide, RallyTarget, RallyTracker, StoryState, StreamMode};
+use crate::story::{
+    self, Boom, CashTracker, CutsceneDetector, DownedState, DownedTick, Hit, HostRide, PING_ENEMY,
+    PING_POINT, PING_VEHICLE, Ping, RallyTarget, RallyTracker, Revive, StoryState, StreamMode,
+};
 use crate::stream;
 
 // ---- Win32 -----------------------------------------------------------------
@@ -126,6 +129,7 @@ const VH_NOTICE_TOAST: i32 = 11;
 
 const VH_MARKER_FRIENDLY: u32 = 0xFAAB_68A9;
 const VH_MARKER_OBJECTIVE: u32 = 0x1857_A152;
+const VH_MARKER_WAYPOINT: u32 = 0x85C4_987B;
 const VH_MARKER_COLOUR_RED: u32 = 0x4A03_AC42;
 const VH_MARKER_COLOUR_GREEN: u32 = 0x0493_C56C;
 const VH_MARKER_COLOUR_LIGHT_BLUE: u32 = 0xBAA4_FFB4;
@@ -133,6 +137,73 @@ const VH_MARKER_COLOUR_YELLOW: u32 = 0x020E_AFA0;
 
 const VH_WORLD_PEDS: i32 = 0;
 const VH_WORLD_VEHICLES: i32 = 1;
+const VH_WORLD_OBJECTS: i32 = 2;
+
+const VH_MONEY_WALLET: i32 = 0;
+#[allow(dead_code)]
+const VH_PAD_PLAYSTATION: i32 = 2;
+
+const PAD_UP: u16 = 0x0001;
+const PAD_DOWN: u16 = 0x0002;
+const PAD_LEFT: u16 = 0x0004;
+const PAD_RIGHT: u16 = 0x0008;
+const PAD_LB: u16 = 0x0100;
+const PAD_RB: u16 = 0x0200;
+const PAD_A: u16 = 0x1000;
+const PAD_B: u16 = 0x2000;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct VhPad {
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct VhWornKey {
+    item: u32,
+    category: u32,
+    key: [u8; 12],
+    has_key: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct VhAmmo {
+    weapon: u32,
+    magazine_size: i32,
+    rounds: i32,
+    total: i32,
+}
+
+type FnGetPadState = unsafe extern "system" fn(*mut VhPad) -> i32;
+type FnGetPadKind = unsafe extern "system" fn() -> i32;
+type FnMapMarkerAdd = unsafe extern "system" fn(Vec3, u32) -> i32;
+type FnMapMarkerMove = unsafe extern "system" fn(i32, Vec3) -> i32;
+type FnMapMarkerScale = unsafe extern "system" fn(i32, f32) -> i32;
+type FnHudPrompt = unsafe extern "system" fn(*const u8) -> i32;
+type FnHudPromptPressed = unsafe extern "system" fn(i32) -> i32;
+type FnHudPromptDelete = unsafe extern "system" fn(i32);
+type FnPedWornKeys = unsafe extern "system" fn(Entity, *mut VhWornKey, i32) -> i32;
+type FnPedWornEquip = unsafe extern "system" fn(Entity, *const u8) -> i32;
+type FnMoneyGet = unsafe extern "system" fn(i32) -> i64;
+type FnMoneyAdd = unsafe extern "system" fn(i32, i64) -> i32;
+type FnGiveWeapon = unsafe extern "system" fn(Entity, u32) -> i32;
+type FnPedAmmo = unsafe extern "system" fn(Entity, *mut VhAmmo, i32) -> i32;
+type FnPedAmmoSet = unsafe extern "system" fn(Entity, u32, i32, i32) -> i32;
+type FnGetVehicleParts = unsafe extern "system" fn(Entity, *mut u32, i32) -> i32;
+type FnAddVehiclePart = unsafe extern "system" fn(Entity, u32) -> i32;
+type FnVehiclePlateGet = unsafe extern "system" fn(Entity, *mut u8, i32) -> i32;
+type FnVehiclePlateSet = unsafe extern "system" fn(Entity, *const u8) -> i32;
+type FnRadioStationNow = unsafe extern "system" fn() -> u32;
+type FnRadioStationTune = unsafe extern "system" fn(u32) -> i32;
+type FnSpawnObject = unsafe extern "system" fn(u64, Vec3, *mut Entity) -> i32;
 
 struct Hook {
     script_register: FnScriptRegister,
@@ -165,6 +236,29 @@ struct Hook {
     create_texture_from_pixels: Option<FnCreateTextureFromPixels>,
     set_texture_pixels: Option<FnSetTexturePixels>,
     draw_image: Option<FnDrawImage>,
+    get_pad_state: Option<FnGetPadState>,
+    #[allow(dead_code)]
+    get_pad_kind: Option<FnGetPadKind>,
+    map_marker_add: Option<FnMapMarkerAdd>,
+    map_marker_move: Option<FnMapMarkerMove>,
+    map_marker_scale: Option<FnMapMarkerScale>,
+    hud_prompt: Option<FnHudPrompt>,
+    hud_prompt_pressed: Option<FnHudPromptPressed>,
+    hud_prompt_delete: Option<FnHudPromptDelete>,
+    ped_worn_keys: Option<FnPedWornKeys>,
+    ped_worn_equip: Option<FnPedWornEquip>,
+    money_get: Option<FnMoneyGet>,
+    money_add: Option<FnMoneyAdd>,
+    give_weapon: Option<FnGiveWeapon>,
+    ped_ammo: Option<FnPedAmmo>,
+    ped_ammo_set: Option<FnPedAmmoSet>,
+    get_vehicle_parts: Option<FnGetVehicleParts>,
+    add_vehicle_part: Option<FnAddVehiclePart>,
+    vehicle_plate_get: Option<FnVehiclePlateGet>,
+    vehicle_plate_set: Option<FnVehiclePlateSet>,
+    radio_station_now: Option<FnRadioStationNow>,
+    radio_station_tune: Option<FnRadioStationTune>,
+    spawn_object: Option<FnSpawnObject>,
 }
 
 impl Hook {
@@ -216,6 +310,28 @@ impl Hook {
             create_texture_from_pixels: unsafe { symbol(module, "createTextureFromPixels") },
             set_texture_pixels: unsafe { symbol(module, "setTexturePixels") },
             draw_image: unsafe { symbol(module, "drawImage") },
+            get_pad_state: unsafe { symbol(module, "getPadState") },
+            get_pad_kind: unsafe { symbol(module, "getPadKind") },
+            map_marker_add: unsafe { symbol(module, "mapMarkerAdd") },
+            map_marker_move: unsafe { symbol(module, "mapMarkerMove") },
+            map_marker_scale: unsafe { symbol(module, "mapMarkerScale") },
+            hud_prompt: unsafe { symbol(module, "hudPrompt") },
+            hud_prompt_pressed: unsafe { symbol(module, "hudPromptPressed") },
+            hud_prompt_delete: unsafe { symbol(module, "hudPromptDelete") },
+            ped_worn_keys: unsafe { symbol(module, "pedWornKeys") },
+            ped_worn_equip: unsafe { symbol(module, "pedWornEquip") },
+            money_get: unsafe { symbol(module, "moneyGet") },
+            money_add: unsafe { symbol(module, "moneyAdd") },
+            give_weapon: unsafe { symbol(module, "giveWeapon") },
+            ped_ammo: unsafe { symbol(module, "pedAmmo") },
+            ped_ammo_set: unsafe { symbol(module, "pedAmmoSet") },
+            get_vehicle_parts: unsafe { symbol(module, "getVehicleParts") },
+            add_vehicle_part: unsafe { symbol(module, "addVehiclePart") },
+            vehicle_plate_get: unsafe { symbol(module, "vehiclePlateGet") },
+            vehicle_plate_set: unsafe { symbol(module, "vehiclePlateSet") },
+            radio_station_now: unsafe { symbol(module, "radioStationNow") },
+            radio_station_tune: unsafe { symbol(module, "radioStationTune") },
+            spawn_object: unsafe { symbol(module, "spawnObject") },
         })
     }
 }
@@ -443,6 +559,29 @@ mod id {
     pub const SET_VEHICLE_ENGINE_HEALTH: u64 = 0x74B9_AB10_7423_A466;
     pub const IS_VEHICLE_SIREN_ON: u64 = 0x2BD8_340A_7E06_12F6;
     pub const SET_VEHICLE_SIREN: u64 = 0x1B91_07B9_A2DD_FF65;
+    // Story Co-op 2.1: projection, waypoint, posture, vehicle damage, explosions, objects, partner swap.
+    pub const GET_SCREEN_COORD_FROM_WORLD_COORD: u64 = 0x3374_F139_34AF_2850;
+    pub const IS_WAYPOINT_ACTIVE: u64 = 0x3954_A11B_DFD4_E440;
+    pub const GET_WAYPOINT_COORDS: u64 = 0x3C08_78C4_D64C_F2F8;
+    pub const IS_PED_DUCKING: u64 = 0x4A3A_1814_99F7_9EF6;
+    pub const IS_PED_AIMING_FROM_COVER: u64 = 0x95CC_FF1A_C667_4ED8;
+    pub const IS_PED_GOING_INTO_COVER: u64 = 0xC81A_652A_609A_243A;
+    pub const IS_PED_RELOADING: u64 = 0x739B_A6AE_DB4E_FF39;
+    pub const IS_AIM_CAM_ACTIVE: u64 = 0x46F6_1F88_9670_BA90;
+    pub const TASK_DUCK: u64 = 0x6794_53DC_5EB4_A040;
+    pub const TASK_RELOAD_WEAPON: u64 = 0xA946_32D2_9D2D_6E90;
+    pub const IS_VEHICLE_TYRE_BURST: u64 = 0x0522_993D_5719_2214;
+    pub const SET_VEHICLE_TYRE_BURST: u64 = 0x7EBE_F0D1_E7E8_8C8D;
+    pub const IS_VEHICLE_DOOR_FULLY_OPEN: u64 = 0xC385_6EF8_851E_6EEB;
+    pub const IS_VEHICLE_DOOR_BROKEN: u64 = 0xFD52_CBFD_1686_44A9;
+    pub const SET_VEHICLE_DOOR_OPEN: u64 = 0x5B98_DBED_AAF3_1C6D;
+    pub const SET_VEHICLE_DOOR_SHUT: u64 = 0xE02F_15F6_95C3_DB46;
+    pub const SET_VEHICLE_DOOR_BROKEN: u64 = 0x5E39_287F_6999_30DF;
+    pub const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
+    pub const ADD_OWNED_EXPLOSION: u64 = 0x9B2B_2FE9_27B5_6E85;
+    pub const IS_EXPLOSION_IN_SPHERE: u64 = 0x27D3_446F_29D2_27B9;
+    pub const IS_ENTITY_AN_OBJECT: u64 = 0x5C8A_0210_F5D8_5AB9;
+    pub const VI_CHANGE_PLAYER_PED: u64 = 0x0AB7_68C9_0340_657C;
 }
 
 unsafe fn has_native(hook: &Hook, native: u64) -> bool {
@@ -509,6 +648,366 @@ unsafe fn attach_marker(hook: &Hook, entity: Entity, style: u32, colour: u32) ->
         unsafe { set_colour(id, colour) };
     }
     id
+}
+
+unsafe fn add_pos_marker(hook: &Hook, p: [f32; 3], style: u32, colour: u32, scale: f32) -> i32 {
+    let Some(add) = hook.map_marker_add else { return 0 };
+    let id = unsafe { add(Vec3::at(p), style) };
+    if id > 0 {
+        if colour != 0
+            && let Some(set_colour) = hook.map_marker_colour
+        {
+            unsafe { set_colour(id, colour) };
+        }
+        if (scale - 1.0).abs() > 0.01
+            && let Some(set_scale) = hook.map_marker_scale
+        {
+            unsafe { set_scale(id, scale) };
+        }
+    }
+    id
+}
+
+unsafe fn move_pos_marker(hook: &Hook, id: i32, p: [f32; 3]) {
+    if id > 0
+        && let Some(mv) = hook.map_marker_move
+    {
+        unsafe { mv(id, Vec3::at(p)) };
+    }
+}
+
+unsafe fn screen_coord(hook: &Hook, p: [f32; 3]) -> Option<(f32, f32)> {
+    if !unsafe { has_native(hook, id::GET_SCREEN_COORD_FROM_WORLD_COORD) } {
+        return None;
+    }
+    let [xy, z] = pack(p);
+    let mut sx_buf = [0u64; 2];
+    let mut sy_buf = [0u64; 2];
+    let ok = unsafe {
+        cell(
+            hook,
+            id::GET_SCREEN_COORD_FROM_WORLD_COORD,
+            &[xy, z, sx_buf.as_mut_ptr() as u64, sy_buf.as_mut_ptr() as u64],
+        )
+    } & 0xFF
+        != 0;
+    if !ok {
+        return None;
+    }
+    let sx = f32::from_bits(sx_buf[0] as u32);
+    let sy = f32::from_bits(sy_buf[0] as u32);
+    if (0.0..=1.0).contains(&sx) && (0.0..=1.0).contains(&sy) {
+        Some((sx, sy))
+    } else {
+        None
+    }
+}
+
+unsafe fn read_waypoint(hook: &Hook) -> Option<[f32; 3]> {
+    if !unsafe { has_native(hook, id::IS_WAYPOINT_ACTIVE) }
+        || !unsafe { has_native(hook, id::GET_WAYPOINT_COORDS) }
+    {
+        return None;
+    }
+    if unsafe { cell(hook, id::IS_WAYPOINT_ACTIVE, &[]) } & 0xFF == 0 {
+        return None;
+    }
+    let ret = unsafe { call(hook, id::GET_WAYPOINT_COORDS, &[]) };
+    if ret.is_null() {
+        return None;
+    }
+    let p = unsafe { unpack([*ret, *ret.add(1)]) };
+    if p.iter().all(|v| v.is_finite()) && (p[0] != 0.0 || p[1] != 0.0) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+unsafe fn read_radio(hook: &Hook) -> u32 {
+    hook.radio_station_now.map(|f| unsafe { f() }).unwrap_or(0)
+}
+
+unsafe fn tune_radio(hook: &Hook, station: u32) {
+    if let Some(tune) = hook.radio_station_tune {
+        unsafe { tune(station) };
+    }
+}
+
+unsafe fn read_wallet(hook: &Hook) -> i64 {
+    hook.money_get.map(|f| unsafe { f(VH_MONEY_WALLET) }).unwrap_or(-1)
+}
+
+unsafe fn add_wallet(hook: &Hook, amount: i64) -> bool {
+    if amount <= 0 {
+        return false;
+    }
+    hook.money_add
+        .is_some_and(|f| unsafe { f(VH_MONEY_WALLET, amount) != 0 })
+}
+
+unsafe fn read_weapon_ammo(hook: &Hook, ped: Entity, weapon: u32) -> Option<(i32, i32)> {
+    if weapon == 0 {
+        return None;
+    }
+    let get = hook.ped_ammo?;
+    let mut buf = [VhAmmo::default(); 16];
+    let n = unsafe { get(ped, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return None;
+    }
+    let count = (n as usize).min(buf.len());
+    buf[..count]
+        .iter()
+        .find(|a| a.weapon == weapon)
+        .map(|a| (a.magazine_size, a.total))
+}
+
+unsafe fn sync_host_weapon_to_client(
+    hook: &Hook,
+    ped: Entity,
+    weapon: u32,
+    total_ammo: i32,
+    force_equip: bool,
+) -> bool {
+    if weapon == 0 || !ped.valid() {
+        return false;
+    }
+    let cur = unsafe { weapon_of(hook, ped) };
+    if cur != weapon
+        && let Some(give) = hook.give_weapon
+    {
+        if unsafe { give(ped, weapon) } == 0 {
+            return false;
+        }
+        if force_equip {
+            let [a, b] = ped.cells();
+            unsafe { call(hook, id::SET_CURRENT_PED_WEAPON, &[a, b, u64::from(weapon), 1, 0, 0, 0, 0]) };
+        }
+    }
+    if total_ammo > 0
+        && let Some(set_ammo) = hook.ped_ammo_set
+    {
+        let (mag, _) = unsafe { read_weapon_ammo(hook, ped, weapon) }.unwrap_or((30, 0));
+        let total = total_ammo.clamp(1, 9999);
+        let rounds = mag.max(1).min(total);
+        unsafe { set_ammo(ped, weapon, rounds, total) };
+    }
+    true
+}
+
+unsafe fn tyre_burst_mask(hook: &Hook, car: Entity) -> u8 {
+    if !unsafe { has_native(hook, id::IS_VEHICLE_TYRE_BURST) } {
+        return 0;
+    }
+    let [a, b] = car.cells();
+    let mut mask = 0u8;
+    for wheel in 0..6u32 {
+        if unsafe { cell(hook, id::IS_VEHICLE_TYRE_BURST, &[a, b, u64::from(wheel), 0]) } & 0xFF != 0 {
+            mask |= 1 << wheel;
+        }
+    }
+    mask
+}
+
+unsafe fn apply_tyre_mask(hook: &Hook, car: Entity, mask: u8, prev: u8) {
+    let newly = mask & !prev;
+    if newly == 0 || !unsafe { has_native(hook, id::SET_VEHICLE_TYRE_BURST) } {
+        return;
+    }
+    let [a, b] = car.cells();
+    for wheel in 0..6u32 {
+        if newly & (1 << wheel) != 0 {
+            unsafe {
+                call(
+                    hook,
+                    id::SET_VEHICLE_TYRE_BURST,
+                    &[a, b, u64::from(wheel), 1, u64::from(1000.0f32.to_bits())],
+                );
+            }
+        }
+    }
+}
+
+unsafe fn door_open_mask(hook: &Hook, car: Entity) -> u8 {
+    if !unsafe { has_native(hook, id::IS_VEHICLE_DOOR_FULLY_OPEN) } {
+        return 0;
+    }
+    let [a, b] = car.cells();
+    let mut mask = 0u8;
+    for door in 0..6u32 {
+        if unsafe { cell(hook, id::IS_VEHICLE_DOOR_FULLY_OPEN, &[a, b, u64::from(door)]) } & 0xFF != 0 {
+            mask |= 1 << door;
+        }
+    }
+    mask
+}
+
+unsafe fn door_broken_mask(hook: &Hook, car: Entity) -> u8 {
+    if !unsafe { has_native(hook, id::IS_VEHICLE_DOOR_BROKEN) } {
+        return 0;
+    }
+    let [a, b] = car.cells();
+    let mut mask = 0u8;
+    for door in 0..6u32 {
+        if unsafe { cell(hook, id::IS_VEHICLE_DOOR_BROKEN, &[a, b, u64::from(door)]) } & 0xFF != 0 {
+            mask |= 1 << door;
+        }
+    }
+    mask
+}
+
+unsafe fn apply_door_masks(hook: &Hook, car: Entity, open: u8, broken: u8, prev_open: u8, prev_broken: u8) {
+    let [a, b] = car.cells();
+    let can_open = unsafe { has_native(hook, id::SET_VEHICLE_DOOR_OPEN) };
+    let can_shut = unsafe { has_native(hook, id::SET_VEHICLE_DOOR_SHUT) };
+    let can_break = unsafe { has_native(hook, id::SET_VEHICLE_DOOR_BROKEN) };
+    for door in 0..6u32 {
+        let bit = 1u8 << door;
+        if broken & bit != 0 && prev_broken & bit == 0 && can_break {
+            unsafe { call(hook, id::SET_VEHICLE_DOOR_BROKEN, &[a, b, u64::from(door), 1]) };
+        } else if open & bit != 0 && prev_open & bit == 0 && can_open {
+            unsafe { call(hook, id::SET_VEHICLE_DOOR_OPEN, &[a, b, u64::from(door), 0, 1]) };
+        } else if open & bit == 0 && prev_open & bit != 0 && broken & bit == 0 && can_shut {
+            unsafe { call(hook, id::SET_VEHICLE_DOOR_SHUT, &[a, b, u64::from(door), 1]) };
+        }
+    }
+}
+
+unsafe fn read_vehicle_plate(hook: &Hook, car: Entity) -> String {
+    let Some(get) = hook.vehicle_plate_get else { return String::new() };
+    let mut buf = [0u8; 16];
+    if unsafe { get(car, buf.as_mut_ptr(), buf.len() as i32) } == 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim_end().to_string()
+}
+
+unsafe fn set_vehicle_plate(hook: &Hook, car: Entity, plate: &str) {
+    let Some(set) = hook.vehicle_plate_set else { return };
+    let clean: String = plate
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+        .take(8)
+        .collect();
+    if !clean.is_empty()
+        && let Ok(cstr) = CString::new(clean)
+    {
+        unsafe { set(car, cstr.as_ptr() as *const u8) };
+    }
+}
+
+unsafe fn read_vehicle_parts(hook: &Hook, car: Entity) -> Vec<u32> {
+    let Some(get) = hook.get_vehicle_parts else { return Vec::new() };
+    let mut buf = [0u32; 24];
+    let n = unsafe { get(car, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    buf[..(n as usize).min(buf.len())].to_vec()
+}
+
+unsafe fn apply_vehicle_parts(
+    hook: &Hook,
+    car: Entity,
+    parts: &[u32],
+    applied: &mut Vec<u32>,
+    budget: usize,
+) {
+    let Some(add) = hook.add_vehicle_part else { return };
+    let mut done = 0usize;
+    for &part in parts {
+        if done >= budget {
+            break;
+        }
+        if part == 0 || applied.contains(&part) {
+            continue;
+        }
+        let _ = unsafe { add(car, part) };
+        applied.push(part);
+        done += 1;
+    }
+}
+
+unsafe fn read_worn_keys(hook: &Hook, ped: Entity) -> Vec<[u8; 12]> {
+    let Some(get) = hook.ped_worn_keys else { return Vec::new() };
+    let mut buf = [VhWornKey::default(); 24];
+    let n = unsafe { get(ped, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    buf[..(n as usize).min(buf.len())]
+        .iter()
+        .filter(|w| w.has_key != 0)
+        .map(|w| w.key)
+        .collect()
+}
+
+unsafe fn read_posture_flags(hook: &Hook, ped: Entity) -> u8 {
+    let [a, b] = ped.cells();
+    let mut pf = 0u8;
+    if unsafe { has_native(hook, id::IS_PED_DUCKING) }
+        && unsafe { cell(hook, id::IS_PED_DUCKING, &[a, b]) } & 0xFF != 0
+    {
+        pf |= PF_CROUCH;
+    }
+    let in_cover = (unsafe { has_native(hook, id::IS_PED_AIMING_FROM_COVER) }
+        && unsafe { cell(hook, id::IS_PED_AIMING_FROM_COVER, &[a, b]) } as i32 != 0)
+        || (unsafe { has_native(hook, id::IS_PED_GOING_INTO_COVER) }
+            && unsafe { cell(hook, id::IS_PED_GOING_INTO_COVER, &[a, b]) } as i32 != 0);
+    if in_cover {
+        pf |= PF_COVER;
+    }
+    if unsafe { has_native(hook, id::IS_PED_RELOADING) }
+        && unsafe { cell(hook, id::IS_PED_RELOADING, &[a, b]) } & 0xFF != 0
+    {
+        pf |= PF_RELOAD;
+    }
+    if unsafe { has_native(hook, id::IS_AIM_CAM_ACTIVE) }
+        && unsafe { cell(hook, id::IS_AIM_CAM_ACTIVE, &[]) } & 0xFF != 0
+    {
+        pf |= PF_AIMING;
+    }
+    pf
+}
+
+unsafe fn sync_puppet_posture(hook: &Hook, puppet: &mut Puppet, pf: u8, now: Instant) {
+    if puppet.dead || puppet.ride.is_some() || !puppet.entity.valid() {
+        return;
+    }
+    let [a, b] = puppet.entity.cells();
+    if pf & (PF_DOWNED | PF_CROUCH) != 0
+        && now >= puppet.duck_at
+        && unsafe { has_native(hook, id::TASK_DUCK) }
+    {
+        puppet.duck_at = now + Duration::from_millis(1500);
+        unsafe { call(hook, id::TASK_DUCK, &[a, b, 2000]) };
+    }
+    let reloading = pf & PF_RELOAD != 0;
+    if reloading
+        && !puppet.was_reload
+        && now >= puppet.reload_at
+        && unsafe { has_native(hook, id::TASK_RELOAD_WEAPON) }
+    {
+        puppet.reload_at = now + Duration::from_secs(2);
+        unsafe { call(hook, id::TASK_RELOAD_WEAPON, &[a, b, 1]) };
+    }
+    puppet.was_reload = reloading;
+}
+
+unsafe fn spawn_explosion(hook: &Hook, owner: Option<Entity>, pos: [f32; 3], kind: i32, scale: f32) {
+    let [xy, z] = pack(pos);
+    let sc = u64::from(scale.clamp(0.2, 4.0).to_bits());
+    let shake = u64::from(0.5f32.to_bits());
+    if let Some(ped) = owner
+        && unsafe { has_native(hook, id::ADD_OWNED_EXPLOSION) }
+    {
+        let [pa, pb] = ped.cells();
+        unsafe { call(hook, id::ADD_OWNED_EXPLOSION, &[pa, pb, xy, z, u64::from(kind as u32), sc, 1, 0, shake]) };
+    } else if unsafe { has_native(hook, id::ADD_EXPLOSION) } {
+        unsafe { call(hook, id::ADD_EXPLOSION, &[xy, z, u64::from(kind as u32), sc, 1, 0, shake]) };
+    }
 }
 
 unsafe fn seat_of(hook: &Hook, ped: Entity) -> i32 {
@@ -1778,7 +2277,11 @@ unsafe fn ride_of(hook: &Hook, ped: Entity) -> Option<Ride> {
     let rot = unsafe { entity_rot(hook, car) };
     let sr = unsafe { siren_on(hook, car) };
     let eh = unsafe { engine_health(hook, car) }.clamp(-100.0, 1000.0) as i16;
-    Some(Ride { m, p, h, st: seat, mp, rd: false, rot, sr, eh })
+    let ty = unsafe { tyre_burst_mask(hook, car) };
+    let dr = unsafe { door_open_mask(hook, car) };
+    let db = unsafe { door_broken_mask(hook, car) };
+    let rs = unsafe { read_radio(hook) };
+    Some(Ride { m, p, h, st: seat, mp, rd: false, rot, sr, eh, ty: 0, dr: 0, db: 0, rs: 0 }.with_details(ty, dr, db, rs))
 }
 
 /// Turns a replicated car's engine over, so it idles, revs and sounds like the
@@ -1984,7 +2487,7 @@ unsafe fn seen_of(hook: &Hook, e: Entity, host_ped: Entity) -> entities::Seen {
     if unsafe { on_fire(hook, e) } {
         fl |= entities::FL_ON_FIRE;
     }
-    let (w, hp, hd, eh, rot, dm) = if vehicle {
+    let (w, hp, hd, eh, rot, dm, ty, dr, db) = if vehicle {
         let eng = unsafe { engine_health(hook, e) };
         if eng <= 0.0 || (unsafe { has_native(hook, id::IS_ENTITY_DEAD) }
             && unsafe { cell(hook, id::IS_ENTITY_DEAD, &cells) } & 0xFF != 0)
@@ -2003,7 +2506,10 @@ unsafe fn seen_of(hook: &Hook, e: Entity, host_ped: Entity) -> entities::Seen {
             }
         }
         let r = unsafe { entity_rot(hook, e) };
-        (0, 0, entities::DISP_NEUTRAL, eng.clamp(-100.0, 1000.0) as i16, r, driver_model)
+        let ty = unsafe { tyre_burst_mask(hook, e) };
+        let dr = unsafe { door_open_mask(hook, e) };
+        let db = unsafe { door_broken_mask(hook, e) };
+        (0, 0, entities::DISP_NEUTRAL, eng.clamp(-100.0, 1000.0) as i16, r, driver_model, ty, dr, db)
     } else {
         if unsafe { is_dead(hook, e) } {
             fl |= entities::FL_DEAD;
@@ -2031,7 +2537,7 @@ unsafe fn seen_of(hook: &Hook, e: Entity, host_ped: Entity) -> entities::Seen {
         } else {
             entities::DISP_NEUTRAL
         };
-        (w, hp, hd, 0, [0.0; 3], 0)
+        (w, hp, hd, 0, [0.0; 3], 0, 0, 0, 0)
     };
     entities::Seen {
         m: model,
@@ -2046,6 +2552,9 @@ unsafe fn seen_of(hook: &Hook, e: Entity, host_ped: Entity) -> entities::Seen {
         eh,
         rot,
         dm,
+        ty,
+        dr,
+        db,
     }
 }
 
@@ -2112,6 +2621,33 @@ unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec
         }
         taken.push(e);
         out.push(seen);
+    }
+    if cfg.story_coop && cfg.story_sync_props && hook.world_get_all.is_some() {
+        for e in unsafe { world_entities(hook, VH_WORLD_OBJECTS, 128) } {
+            if taken.contains(&e) || skip.contains(&e) || !unsafe { exists(hook, e) } {
+                continue;
+            }
+            let cells = e.cells();
+            let is_obj = !unsafe { has_native(hook, id::IS_ENTITY_AN_OBJECT) }
+                || unsafe { cell(hook, id::IS_ENTITY_AN_OBJECT, &cells) } & 0xFF != 0;
+            if !is_obj {
+                continue;
+            }
+            let is_mission = (unsafe { cell(hook, id::IS_ENTITY_A_MISSION_ENTITY, &cells) } & 0xFF != 0)
+                || (unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &cells) } as u32 == 7);
+            if !is_mission {
+                continue;
+            }
+            let m = unsafe { cell(hook, id::GET_ENTITY_MODEL, &cells) };
+            let p = unsafe { coords(hook, e) };
+            if m == 0 || apart(here, p) > mission_radius {
+                continue;
+            }
+            let h = unsafe { heading(hook, e) };
+            let rot = unsafe { entity_rot(hook, e) };
+            taken.push(e);
+            out.push(entities::Seen::object(m, p, h, rot));
+        }
     }
     entities::prioritize(&mut out, here, max_count);
     out
@@ -3114,6 +3650,16 @@ unsafe fn apply_coop_hits(hook: &Hook, shared: &Shared, ped: Entity) {
                 let cur_hp = unsafe { engine_health(hook, target) };
                 let loss = (hit.dm as f32 * 4.0).max(20.0);
                 unsafe { set_engine_health(hook, target, (cur_hp - loss).max(-100.0)) };
+                if (0..6).contains(&hit.ty) && unsafe { has_native(hook, id::SET_VEHICLE_TYRE_BURST) } {
+                    let [va, vb] = target.cells();
+                    unsafe {
+                        call(
+                            hook,
+                            id::SET_VEHICLE_TYRE_BURST,
+                            &[va, vb, u64::from(hit.ty as u32), 1, u64::from(1000.0f32.to_bits())],
+                        );
+                    }
+                }
                 let end = [at[0], at[1], at[2] + 0.5];
                 let origin = [at[0], at[1], at[2] + 1.2];
                 unsafe { shoot_bullet(hook, Shot::new(hit.w, origin, end, hit.dm), ped) };
@@ -3165,11 +3711,17 @@ unsafe fn damageable(hook: &Hook, e: Entity) {
 struct Gunplay {
     /// When the last round was sent, so a held trigger is not one round a frame.
     last: Instant,
+    /// Last shot impact position and timestamp for explosion sync detection.
+    last_impact: Option<([f32; 3], Instant)>,
 }
 
 impl Gunplay {
     fn new() -> Gunplay {
-        Gunplay { last: Instant::now() - SHOT_GAP }
+        Gunplay { last: Instant::now() - SHOT_GAP, last_impact: None }
+    }
+
+    fn last_impact(&self) -> Option<([f32; 3], Instant)> {
+        self.last_impact
     }
 
     /// Sends this game's round when the trigger is down, and emits a co-op
@@ -3193,6 +3745,7 @@ impl Gunplay {
         }
         self.last = now;
         let (shot, hit_ent) = unsafe { aimed_shot(hook, ped, gun) };
+        self.last_impact = Some((shot.p, now));
         shared.fire(shot);
         if cfg.story_coop && status.role == "client" && shot.dm > 0 {
             let mut matched = hit_ent.and_then(|t| remotes.values().find(|r| r.entity == t));
@@ -3203,7 +3756,15 @@ impl Gunplay {
             }
             if let Some(remote) = matched {
                 let at = unsafe { coords(hook, remote.entity) };
-                shared.push_hit_out(Hit::new(remote.seen.m, at, shot.w, shot.dm, remote.seen.k, remote.seen.ms));
+                let mut hit = Hit::new(remote.seen.m, at, shot.w, shot.dm, remote.seen.k, remote.seen.ms);
+                if remote.seen.k == entities::VEHICLE {
+                    let cur_ty = unsafe { tyre_burst_mask(hook, remote.entity) };
+                    let newly_burst = cur_ty & !remote.tyres;
+                    if newly_burst != 0 {
+                        hit = hit.with_tyre(newly_burst.trailing_zeros() as i8);
+                    }
+                }
+                shared.push_hit_out(hit);
             }
         }
     }
@@ -3226,6 +3787,8 @@ static HUD_KEY: AtomicU32 = AtomicU32::new(0x72);
 static CUTSCENE_KEY: AtomicU32 = AtomicU32::new(0x23);
 /// Client rally / board host vehicle key (`f12` default).
 static RALLY_KEY: AtomicU32 = AtomicU32::new(0x7B);
+/// Tactical world ping key (`b` default).
+static PING_KEY: AtomicU32 = AtomicU32::new(0x42);
 /// Desired host media stream mode (`StreamMode as u8`).
 static HOST_STREAM_MODE: AtomicU8 = AtomicU8::new(0);
 /// Set on plugin unload so media background threads stop promptly.
@@ -3972,6 +4535,10 @@ fn legs_step(
                 vehicle: None,
                 gun: Gun::default(),
                 model: 0,
+                pf: 0,
+                plate: String::new(),
+                veh_parts: Vec::new(),
+                outfit: Vec::new(),
             },
         ));
     }
@@ -4260,12 +4827,15 @@ const RIDE_LOOK: f32 = 0.25;
 /// A peer in a car: makes the car once, sits the puppet in it, and drives the
 /// car to where the packets say -- aimed at where it is going, not where it
 /// was, so four packets a second do not read as four jumps.
+#[allow(clippy::too_many_arguments)]
 unsafe fn ride_along(
     hook: &Hook,
     stream: &mut Stream,
     spawner: &mut create::Spawner,
     puppet: &mut Puppet,
     ride: Ride,
+    plate: &str,
+    veh_parts: &[u32],
     dt: f32,
     now: Instant,
 ) -> bool {
@@ -4312,6 +4882,9 @@ unsafe fn ride_along(
         match spawner.vehicle(hook, model, ride.p, ride.h) {
             Ok(car) => {
                 unsafe {
+                    if !plate.is_empty() {
+                        set_vehicle_plate(hook, car, plate);
+                    }
                     show_ped(hook, car);
                     give_body(hook, car);
                     start_engine(hook, car);
@@ -4322,6 +4895,8 @@ unsafe fn ride_along(
                     if ride.eh < 950 {
                         set_engine_health(hook, car, f32::from(ride.eh));
                     }
+                    apply_tyre_mask(hook, car, ride.ty, 0);
+                    apply_door_masks(hook, car, ride.dr, ride.db, 0, 0);
                 }
                 puppet.ride = Some(car);
                 puppet.p = ride.p;
@@ -4332,6 +4907,11 @@ unsafe fn ride_along(
                 puppet.to_rot = ride.rot;
                 puppet.siren = ride.sr;
                 puppet.engine_hp = ride.eh;
+                puppet.tyres = ride.ty;
+                puppet.doors_open = ride.dr;
+                puppet.doors_broken = ride.db;
+                puppet.parts_applied.clear();
+                puppet.parts_at = now;
                 puppet.seen_at = now;
                 puppet.vel = [0.0; 3];
                 log_line(hook, &format!("peer's car 0x{:016X}", ride.m));
@@ -4362,6 +4942,19 @@ unsafe fn ride_along(
     if (ride.eh - puppet.engine_hp).abs() >= 25 || (ride.eh < 400 && ride.eh != puppet.engine_hp) {
         unsafe { set_engine_health(hook, car, f32::from(ride.eh)) };
         puppet.engine_hp = ride.eh;
+    }
+    if ride.ty != puppet.tyres {
+        unsafe { apply_tyre_mask(hook, car, ride.ty, puppet.tyres) };
+        puppet.tyres = ride.ty;
+    }
+    if ride.dr != puppet.doors_open || ride.db != puppet.doors_broken {
+        unsafe { apply_door_masks(hook, car, ride.dr, ride.db, puppet.doors_open, puppet.doors_broken) };
+        puppet.doors_open = ride.dr;
+        puppet.doors_broken = ride.db;
+    }
+    if !veh_parts.is_empty() && now >= puppet.parts_at {
+        puppet.parts_at = now + Duration::from_millis(250);
+        unsafe { apply_vehicle_parts(hook, car, veh_parts, &mut puppet.parts_applied, 4) };
     }
     let ahead = now.duration_since(puppet.seen_at).as_secs_f32().min(RIDE_LOOK);
     let k = (dt * RIDE_EASE).min(1.0);
@@ -4482,6 +5075,18 @@ struct Puppet {
     blip: i32,
     /// True when hidden on the host because all vehicle seats were occupied by story NPCs.
     hidden_passenger: bool,
+    tyres: u8,
+    doors_open: u8,
+    doors_broken: u8,
+    parts_applied: Vec<u32>,
+    parts_at: Instant,
+    outfit_applied: Vec<[u8; 12]>,
+    outfit_failed: Vec<[u8; 12]>,
+    outfit_at: Instant,
+    duck_at: Instant,
+    reload_at: Instant,
+    was_reload: bool,
+    downed: bool,
 }
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
@@ -4525,6 +5130,9 @@ struct Remote {
     engine_hp: i16,
     on_fire: bool,
     last_shot: Instant,
+    tyres: u8,
+    doors_open: u8,
+    doors_broken: u8,
 }
 
 /// Takes a client's copy of one of the host's entities away: the car and the
@@ -4658,13 +5266,15 @@ impl Neighbourhood {
         // One line, and only when the count changes: whether the host's own
         // street is being read at all is the first thing to look at in the log.
         let peds = list.iter().filter(|s| s.k == entities::PED).count();
+        let objs = list.iter().filter(|s| s.k == entities::OBJECT).count();
         ent_line(
             hook,
             &format!(
-                "entities: the host has {} ({} peds, {} cars)",
+                "entities: the host has {} ({} peds, {} cars, {} objs)",
                 list.len(),
                 peds,
-                list.len() - peds
+                list.len() - peds - objs,
+                objs
             ),
         );
         shared.set_local_remotes(Some(list));
@@ -4807,6 +5417,9 @@ impl Neighbourhood {
                                     engine_hp: 1000,
                                     on_fire: false,
                                     last_shot: now,
+                                    tyres: slot.seen.ty,
+                                    doors_open: slot.seen.dr,
+                                    doors_broken: slot.seen.db,
                                 },
                             );
                         }
@@ -4878,7 +5491,19 @@ impl Neighbourhood {
                     continue;
                 }
                 spawns += 1;
-                let made = if remote.seen.k == entities::VEHICLE {
+                let made = if remote.seen.k == entities::OBJECT {
+                    match hook.spawn_object {
+                        Some(spawn_obj) => {
+                            let mut obj = Entity::default();
+                            if unsafe { spawn_obj(model, Vec3::at(remote.seen.p), &mut obj) } != 0 && obj.valid() {
+                                Ok(obj)
+                            } else {
+                                Err("spawnObject failed".into())
+                            }
+                        }
+                        None => Err("spawnObject unavailable".into()),
+                    }
+                } else if remote.seen.k == entities::VEHICLE {
                     spawner.vehicle(hook, model, remote.seen.p, remote.seen.h)
                 } else {
                     spawner.ped(hook, model, remote.seen.p, remote.seen.h)
@@ -4887,8 +5512,16 @@ impl Neighbourhood {
                     Ok(entity) => {
                         unsafe {
                             show_ped(hook, entity);
-                            give_body(hook, entity);
-                            if remote.seen.k == entities::VEHICLE {
+                            if remote.seen.k == entities::OBJECT {
+                                if remote.seen.rot != [0.0; 3] {
+                                    set_entity_rot(hook, entity, remote.seen.rot);
+                                } else {
+                                    set_heading(hook, entity, remote.seen.h);
+                                }
+                                remote.dead = false;
+                                remote.exploded = false;
+                            } else if remote.seen.k == entities::VEHICLE {
+                                give_body(hook, entity);
                                 start_engine(hook, entity);
                                 if remote.seen.fl & entities::FL_SIREN != 0 {
                                     set_siren(hook, entity, true);
@@ -4901,8 +5534,14 @@ impl Neighbourhood {
                                 if remote.seen.rot != [0.0; 3] {
                                     set_entity_rot(hook, entity, remote.seen.rot);
                                 }
+                                apply_tyre_mask(hook, entity, remote.seen.ty, 0);
+                                apply_door_masks(hook, entity, remote.seen.dr, remote.seen.db, 0, 0);
+                                remote.tyres = remote.seen.ty;
+                                remote.doors_open = remote.seen.dr;
+                                remote.doors_broken = remote.seen.db;
                                 remote.exploded = false;
                             } else {
+                                give_body(hook, entity);
                                 give_gait(hook, entity);
                                 // A copy of the host's ped is meant to be hurt
                                 // and to fall where the host's does.
@@ -4934,7 +5573,7 @@ impl Neighbourhood {
                         remote.walk = Walk::new(remote.seen.p, now);
                         remote.fresh = true;
                         remote.next_check = now;
-                        if cfg.story_coop && remote.seen.ms && !remote.dead && !remote.exploded {
+                        if cfg.story_coop && remote.seen.k != entities::OBJECT && remote.seen.ms && !remote.dead && !remote.exploded {
                             let colour = if remote.seen.k == entities::VEHICLE {
                                 VH_MARKER_COLOUR_YELLOW
                             } else if remote.seen.hd == entities::DISP_HOSTILE {
@@ -4972,6 +5611,22 @@ impl Neighbourhood {
                 remote.driver = None;
                 continue;
             }
+            if remote.seen.k == entities::OBJECT {
+                let moved = apart(remote.p, remote.seen.p) > 0.05;
+                let turned = (remote.rot[0] - remote.seen.rot[0]).abs()
+                    + (remote.rot[1] - remote.seen.rot[1]).abs()
+                    + (remote.rot[2] - remote.seen.rot[2]).abs()
+                    > 1.0;
+                if moved {
+                    unsafe { place(hook, remote.entity, remote.seen.p) };
+                    remote.p = remote.seen.p;
+                }
+                if turned {
+                    unsafe { set_entity_rot(hook, remote.entity, remote.seen.rot) };
+                    remote.rot = remote.seen.rot;
+                }
+                continue;
+            }
             let gone_dead = remote.dead || remote.exploded;
             if cfg.story_coop && remote.seen.ms && !gone_dead && remote.blip == 0 {
                 let colour = if remote.seen.k == entities::VEHICLE {
@@ -5003,6 +5658,24 @@ impl Neighbourhood {
                 {
                     unsafe { set_engine_health(hook, remote.entity, f32::from(remote.seen.eh)) };
                     remote.engine_hp = remote.seen.eh;
+                }
+                if remote.seen.ty != remote.tyres {
+                    unsafe { apply_tyre_mask(hook, remote.entity, remote.seen.ty, remote.tyres) };
+                    remote.tyres = remote.seen.ty;
+                }
+                if remote.seen.dr != remote.doors_open || remote.seen.db != remote.doors_broken {
+                    unsafe {
+                        apply_door_masks(
+                            hook,
+                            remote.entity,
+                            remote.seen.dr,
+                            remote.seen.db,
+                            remote.doors_open,
+                            remote.doors_broken,
+                        );
+                    }
+                    remote.doors_open = remote.seen.dr;
+                    remote.doors_broken = remote.seen.db;
                 }
                 if remote.seen.fl & entities::FL_DEAD != 0 && !remote.exploded {
                     remote.exploded = true;
@@ -5268,6 +5941,7 @@ unsafe fn boot(module: Module) {
     LIST_KEY.store(crate::config::key_code(&cfg.players_key), Ordering::Relaxed);
     CUTSCENE_KEY.store(crate::config::key_code(&cfg.cutscene_key), Ordering::Relaxed);
     RALLY_KEY.store(crate::config::key_code(&cfg.rally_key), Ordering::Relaxed);
+    PING_KEY.store(crate::config::key_code(&cfg.ping_key), Ordering::Relaxed);
     let _ = CONFIG.set(cfg.clone());
 
     log_line(hook, &format!("ViceLAN {}: menu on {}", crate::VERSION, cfg.menu_key.to_ascii_uppercase()));
@@ -5379,7 +6053,7 @@ fn list_held() -> bool {
 /// Every key goes to the menu's queue ([`crate::input`]); `hud_key` (F3) shows
 /// and hides the status line; `cutscene_key` (End) toggles manual cutscene
 /// streaming (host); `rally_key` (F12) rallies to the host / boards the host's
-/// car (client).
+/// car (client); `ping_key` (B) places a tactical world ping.
 unsafe extern "system" fn on_key(key: u32, _repeats: u16, scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
     crate::input::on_key(key, scan, up_now == 0);
     if was_down != 0 || up_now == 0 {
@@ -5391,6 +6065,7 @@ unsafe extern "system" fn on_key(key: u32, _repeats: u16, scan: u8, _extended: i
     } else if let Some(shared) = SHARED.get() {
         let cutscene_vk = CUTSCENE_KEY.load(Ordering::Relaxed);
         let rally_vk = RALLY_KEY.load(Ordering::Relaxed);
+        let ping_vk = PING_KEY.load(Ordering::Relaxed);
         if cutscene_vk != 0 && key == cutscene_vk {
             let status = shared.status();
             if status.enabled && status.role == "host" {
@@ -5407,6 +6082,11 @@ unsafe extern "system" fn on_key(key: u32, _repeats: u16, scan: u8, _extended: i
             let status = shared.status();
             if status.enabled && status.role == "client" {
                 shared.request_rally();
+            }
+        } else if ping_vk != 0 && key == ping_vk && !crate::input::capturing() {
+            let status = shared.status();
+            if status.enabled && status.connected {
+                shared.request_ping();
             }
         }
     }
@@ -5458,6 +6138,7 @@ unsafe extern "system" fn script_main() {
     let mut cfg = CONFIG.get().cloned().unwrap_or_default();
     let mut menu = Menu::new();
     let mut linger = false;
+    let mut pad_menu = PadMenuState::new();
     let started = Instant::now();
     let mut next_settings = Instant::now();
     let mut models = Models::new(
@@ -5500,7 +6181,7 @@ unsafe extern "system" fn script_main() {
                 now,
             )
         };
-        unsafe { menu_frame(hook, shared, &mut menu, &mut linger, started) };
+        unsafe { menu_frame(hook, shared, &mut menu, &mut linger, &mut pad_menu, started, now) };
         // What the menu's Options change reaches the pass within a second.
         if now >= next_settings {
             next_settings = now + Duration::from_secs(1);
@@ -5509,6 +6190,7 @@ unsafe extern "system" fn script_main() {
                 HUD_KEY.store(crate::config::key_code(&cfg.hud_key), Ordering::Relaxed);
                 CUTSCENE_KEY.store(crate::config::key_code(&cfg.cutscene_key), Ordering::Relaxed);
                 RALLY_KEY.store(crate::config::key_code(&cfg.rally_key), Ordering::Relaxed);
+                PING_KEY.store(crate::config::key_code(&cfg.ping_key), Ordering::Relaxed);
             }
         }
         // Said only in a lobby: alone there is nothing of ours to weigh.
@@ -5578,6 +6260,11 @@ unsafe fn tick(
         }
         gun = unsafe { gun_of(hook, ped) };
         let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) };
+        unsafe { story_rt.poll_local_meta(hook, ped, now) };
+        let mut pf = unsafe { read_posture_flags(hook, ped) };
+        if story_rt.downed.is_downed() {
+            pf |= PF_DOWNED;
+        }
         if vehicle.is_none() && !dead {
             on_foot = Some((p, h));
         }
@@ -5590,6 +6277,10 @@ unsafe fn tick(
             vehicle,
             gun,
             model,
+            pf,
+            plate: story_rt.local_plate.clone(),
+            veh_parts: story_rt.local_veh_parts.clone(),
+            outfit: story_rt.local_outfit.clone(),
         }));
         // What this game has: the host sends it, the clients copy it.
         shared.set_local_world(Some(unsafe { world_of(hook, ped) }));
@@ -5703,6 +6394,18 @@ unsafe fn tick(
             aloft_unsaid: 0,
             blip: 0,
             hidden_passenger: false,
+            tyres: 0,
+            doors_open: 0,
+            doors_broken: 0,
+            parts_applied: Vec::new(),
+            parts_at: now,
+            outfit_applied: Vec::new(),
+            outfit_failed: Vec::new(),
+            outfit_at: now,
+            duck_at: now,
+            reload_at: now,
+            was_reload: false,
+            downed: false,
         });
         if !puppet.entity.valid() {
             unsafe { remove_marker(hook, puppet.blip) };
@@ -5736,6 +6439,8 @@ unsafe fn tick(
                         puppet.h = peer.h;
                         puppet.glide = Glide::new(peer.p, peer.h, now);
                         puppet.stride = None;
+                        puppet.outfit_applied.clear();
+                        puppet.outfit_failed.clear();
                         let line = format!(
                             "remote ped for {} (0x{:016X}) at {:.1},{:.1},{:.1}",
                             peer.name, key, peer.p[0], peer.p[1], peer.p[2]
@@ -5770,6 +6475,8 @@ unsafe fn tick(
             puppet.born = now;
             unsafe { delete(hook, puppet.entity) };
             puppet.entity = Entity::default();
+            puppet.outfit_applied.clear();
+            puppet.outfit_failed.clear();
             puppet.retry = now;
             continue;
         }
@@ -5819,6 +6526,23 @@ unsafe fn tick(
         }
         if puppet.dead {
             continue;
+        }
+        puppet.downed = peer.pf & PF_DOWNED != 0;
+        // Real outfit sync via pedWornEquip (calls scriptWait internally): at most 1 piece every 2 s.
+        if !peer.outfit.is_empty()
+            && now >= puppet.outfit_at
+            && let Some(equip) = hook.ped_worn_equip
+            && let Some(piece) = peer
+                .outfit
+                .iter()
+                .find(|k| !puppet.outfit_applied.contains(k) && !puppet.outfit_failed.contains(k))
+        {
+            puppet.outfit_at = now + Duration::from_secs(2);
+            if unsafe { equip(puppet.entity, piece.as_ptr()) } != 0 {
+                puppet.outfit_applied.push(*piece);
+            } else {
+                puppet.outfit_failed.push(*piece);
+            }
         }
         // The gun this player is carrying, in the puppet's hands: what is
         // pointed at you across the street is what their game says is there.
@@ -5888,7 +6612,17 @@ unsafe fn tick(
                 );
             }
             let along = unsafe {
-                ride_along(hook, &mut neighbourhood.stream, spawner, puppet, ride, dt, now)
+                ride_along(
+                    hook,
+                    &mut neighbourhood.stream,
+                    spawner,
+                    puppet,
+                    ride,
+                    &peer.plate,
+                    &peer.veh_parts,
+                    dt,
+                    now,
+                )
             };
             if along {
                 // Seated: whatever walk it was on ended at the door, and the
@@ -6141,6 +6875,7 @@ unsafe fn tick(
                 puppet.auto.pause(now);
             }
         }
+        unsafe { sync_puppet_posture(hook, puppet, peer.pf, now) };
         unsafe { gait_note(hook, puppet, &peer.name, asked, mode, going, goal, cfg, now) };
     }
     if cfg.legs_test != 0 {
@@ -6175,7 +6910,22 @@ unsafe fn tick(
     });
 
     unsafe { replay_shots(hook, shared, puppets) };
-    unsafe { story_rt.step(hook, shared, cfg, ped, puppets, now) };
+    unsafe {
+        story_rt.step(
+            hook,
+            spawner,
+            &mut neighbourhood.stream,
+            shared,
+            cfg,
+            ped,
+            puppets,
+            &neighbourhood.puppets,
+            &peers,
+            combat.last_impact(),
+            now,
+        );
+        story_rt.draw_world_overlays(hook, shared, cfg, ped, &peers, now);
+    }
     unsafe { hud(hook, shared) };
 }
 
@@ -6190,6 +6940,142 @@ const STREAM_BIND_RETRY: Duration = Duration::from_secs(3);
 const STREAM_CONNECT_RETRY: Duration = Duration::from_millis(1500);
 const AUDIO_CHUNK_FRAMES: usize = 960; // 20 ms at 48 kHz
 const AUDIO_CHUNK_SAMPLES: usize = AUDIO_CHUNK_FRAMES * codec::AUDIO_CHANNELS as usize;
+
+const PING_TTL: Duration = Duration::from_secs(12);
+const MAX_ACTIVE_PINGS: usize = 6;
+const REVIVE_RANGE: f32 = 3.5;
+const BOOM_DEDUP_TTL: Duration = Duration::from_millis(1500);
+const BOOM_DEDUP_RADIUS: f32 = 8.0;
+const BOOM_POLL_EVERY: Duration = Duration::from_millis(150);
+
+struct ActivePing {
+    name: String,
+    p: [f32; 3],
+    kind: u8,
+    until: Instant,
+    blip: i32,
+}
+
+#[derive(Default)]
+struct PartnerController {
+    original_ped: Entity,
+    partner_ped: Entity,
+    active_model: u64,
+    retry_at: Option<Instant>,
+}
+
+impl PartnerController {
+    unsafe fn restore(&mut self, hook: &Hook, current_ped: Entity) {
+        if self.original_ped.valid() && unsafe { exists(hook, self.original_ped) } {
+            let pos = if current_ped.valid() && unsafe { exists(hook, current_ped) } {
+                unsafe { coords(hook, current_ped) }
+            } else {
+                unsafe { coords(hook, self.original_ped) }
+            };
+            let hdg = if current_ped.valid() && unsafe { exists(hook, current_ped) } {
+                unsafe { heading(hook, current_ped) }
+            } else {
+                0.0
+            };
+            let [oa, ob] = self.original_ped.cells();
+            unsafe {
+                call(hook, id::FREEZE_ENTITY_POSITION, &[oa, ob, 0]);
+                call(hook, id::SET_ENTITY_COLLISION, &[oa, ob, 1, 1, 1]);
+                call(hook, id::SET_ENTITY_VISIBLE, &[oa, ob, 1]);
+                place(hook, self.original_ped, pos);
+                set_heading(hook, self.original_ped, hdg);
+                if has_native(hook, id::VI_CHANGE_PLAYER_PED) {
+                    call(hook, id::VI_CHANGE_PLAYER_PED, &[0, oa, ob, 0, 1, 0]);
+                }
+            }
+        }
+        if self.partner_ped.valid() && unsafe { exists(hook, self.partner_ped) } {
+            unsafe { delete(hook, self.partner_ped) };
+        }
+        self.original_ped = Entity::default();
+        self.partner_ped = Entity::default();
+        self.active_model = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn step(
+        &mut self,
+        hook: &Hook,
+        spawner: &mut create::Spawner,
+        stream: &mut Stream,
+        ped: Entity,
+        host_model: u64,
+        enabled: bool,
+        safe_to_swap: bool,
+        now: Instant,
+    ) {
+        if !enabled {
+            if self.partner_ped.valid() {
+                unsafe { self.restore(hook, ped) };
+            }
+            return;
+        }
+        if !safe_to_swap || host_model == 0 || !ped.valid() {
+            return;
+        }
+        if self.retry_at.is_some_and(|t| now < t) {
+            return;
+        }
+        let Some(want) = story::partner_lead_model(host_model) else {
+            return;
+        };
+        let cur_model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) };
+        if cur_model == want {
+            self.active_model = want;
+            return;
+        }
+        if !unsafe { stream.ready(hook, want, now) } {
+            return;
+        }
+        self.retry_at = Some(now + Duration::from_secs(5));
+        if !unsafe { has_native(hook, id::VI_CHANGE_PLAYER_PED) } {
+            return;
+        }
+        let pos = unsafe { coords(hook, ped) };
+        let hdg = unsafe { heading(hook, ped) };
+        let old_partner = self.partner_ped;
+        let orig = if self.original_ped.valid() && unsafe { exists(hook, self.original_ped) } {
+            self.original_ped
+        } else {
+            ped
+        };
+        match spawner.ped(hook, want, pos, hdg) {
+            Ok(new_ped) => {
+                unsafe {
+                    show_ped(hook, new_ped);
+                    give_body(hook, new_ped);
+                    let [na, nb] = new_ped.cells();
+                    let ok = cell(hook, id::VI_CHANGE_PLAYER_PED, &[0, na, nb, 0, 1, 0]) & 0xFF != 0;
+                    if ok {
+                        let [oa, ob] = orig.cells();
+                        if orig != new_ped && exists(hook, orig) {
+                            call(hook, id::SET_ENTITY_VISIBLE, &[oa, ob, 0]);
+                            call(hook, id::SET_ENTITY_COLLISION, &[oa, ob, 0, 0, 0]);
+                            call(hook, id::FREEZE_ENTITY_POSITION, &[oa, ob, 1]);
+                        }
+                        if old_partner.valid() && old_partner != orig && old_partner != new_ped {
+                            delete(hook, old_partner);
+                        }
+                        self.original_ped = orig;
+                        self.partner_ped = new_ped;
+                        self.active_model = want;
+                        log_line(hook, &format!("story: auto-partner switched to 0x{want:016X}"));
+                    } else {
+                        delete(hook, new_ped);
+                    }
+                }
+            }
+            Err(why) => {
+                log_line(hook, &format!("story: auto-partner spawn failed: {why}"));
+            }
+        }
+    }
+}
 
 /// Per-frame Story Co-op state machine running on ViceHook's script fiber.
 struct StoryRuntime {
@@ -6209,6 +7095,30 @@ struct StoryRuntime {
     warned_no_tex: bool,
     last_subtitle_count: Option<i32>,
     subtitle_until: Option<Instant>,
+    partner: PartnerController,
+    downed: DownedState,
+    downed_secs_left: u64,
+    revive_prompt: i32,
+    revive_target_uid: String,
+    revive_target_name: String,
+    revive_sent_at: Option<Instant>,
+    prev_pad_a: bool,
+    prev_e_key: bool,
+    cash: CashTracker,
+    last_reward_seq: Option<u32>,
+    last_weapon_sync: Instant,
+    waypoint_blip: i32,
+    waypoint_pos: Option<[f32; 3]>,
+    pings: Vec<ActivePing>,
+    last_radio: u32,
+    local_plate: String,
+    local_veh_parts: Vec<u32>,
+    local_veh_car: Entity,
+    next_veh_meta: Instant,
+    local_outfit: Vec<[u8; 12]>,
+    next_outfit_read: Instant,
+    recent_booms: Vec<([f32; 3], Instant)>,
+    next_boom_poll: Instant,
 }
 
 impl StoryRuntime {
@@ -6231,6 +7141,30 @@ impl StoryRuntime {
             warned_no_tex: false,
             last_subtitle_count: None,
             subtitle_until: None,
+            partner: PartnerController::default(),
+            downed: DownedState::new(),
+            downed_secs_left: 0,
+            revive_prompt: 0,
+            revive_target_uid: String::new(),
+            revive_target_name: String::new(),
+            revive_sent_at: None,
+            prev_pad_a: false,
+            prev_e_key: false,
+            cash: CashTracker::new(),
+            last_reward_seq: None,
+            last_weapon_sync: now - Duration::from_secs(5),
+            waypoint_blip: 0,
+            waypoint_pos: None,
+            pings: Vec::new(),
+            last_radio: 0,
+            local_plate: String::new(),
+            local_veh_parts: Vec::new(),
+            local_veh_car: Entity::default(),
+            next_veh_meta: now,
+            local_outfit: Vec::new(),
+            next_outfit_read: now,
+            recent_booms: Vec::new(),
+            next_boom_poll: now,
         }
     }
 
@@ -6243,18 +7177,364 @@ impl StoryRuntime {
         }
     }
 
-    unsafe fn step(
+    unsafe fn clear_revive_prompt(&mut self, hook: &Hook) {
+        if self.revive_prompt > 0 {
+            if let Some(del) = hook.hud_prompt_delete {
+                unsafe { del(self.revive_prompt) };
+            }
+            self.revive_prompt = 0;
+        }
+        self.revive_target_uid.clear();
+        self.revive_target_name.clear();
+    }
+
+    unsafe fn cleanup_prompts_and_markers(&mut self, hook: &Hook) {
+        unsafe { self.clear_revive_prompt(hook) };
+        if self.waypoint_blip > 0 {
+            unsafe { remove_marker(hook, self.waypoint_blip) };
+            self.waypoint_blip = 0;
+        }
+        self.waypoint_pos = None;
+        for p in self.pings.drain(..) {
+            unsafe { remove_marker(hook, p.blip) };
+        }
+    }
+
+    unsafe fn poll_local_meta(&mut self, hook: &Hook, ped: Entity, now: Instant) {
+        if !ped.valid() {
+            self.local_plate.clear();
+            self.local_veh_parts.clear();
+            self.local_veh_car = Entity::default();
+            self.local_outfit.clear();
+            return;
+        }
+        if let Some(car) = unsafe { vehicle_in(hook, ped) } {
+            if car != self.local_veh_car || now >= self.next_veh_meta {
+                self.local_veh_car = car;
+                self.next_veh_meta = now + Duration::from_secs(2);
+                self.local_plate = unsafe { read_vehicle_plate(hook, car) };
+                self.local_veh_parts = unsafe { read_vehicle_parts(hook, car) };
+            }
+        } else if self.local_veh_car.valid() {
+            self.local_veh_car = Entity::default();
+            self.local_plate.clear();
+            self.local_veh_parts.clear();
+        }
+        if now >= self.next_outfit_read {
+            self.next_outfit_read = now + Duration::from_secs(4);
+            self.local_outfit = unsafe { read_worn_keys(hook, ped) };
+        }
+    }
+
+    fn record_boom(&mut self, pos: [f32; 3], now: Instant) {
+        self.recent_booms.retain(|(_, at)| now.saturating_duration_since(*at) < BOOM_DEDUP_TTL);
+        if self.recent_booms.len() < 16 {
+            self.recent_booms.push((pos, now));
+        }
+    }
+
+    fn near_recent_boom(&mut self, pos: [f32; 3], now: Instant) -> bool {
+        self.recent_booms.retain(|(_, at)| now.saturating_duration_since(*at) < BOOM_DEDUP_TTL);
+        self.recent_booms.iter().any(|(p, _)| apart(*p, pos) <= BOOM_DEDUP_RADIUS)
+    }
+
+    unsafe fn step_explosions(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        ped: Entity,
+        is_host: bool,
+        last_impact: Option<([f32; 3], Instant)>,
+        now: Instant,
+    ) {
+        // Replay incoming explosions from lobby peers (max 4/tick).
+        for (_, boom) in shared.take_booms_in().into_iter().take(4) {
+            if !self.near_recent_boom(boom.p, now) {
+                self.record_boom(boom.p, now);
+                let owner = if is_host && ped.valid() { Some(ped) } else { None };
+                unsafe { spawn_explosion(hook, owner, boom.p, boom.ek, boom.sc) };
+            }
+        }
+        // Detect new local explosions near our recent shot impact or around us.
+        if now < self.next_boom_poll || !unsafe { has_native(hook, id::IS_EXPLOSION_IN_SPHERE) } {
+            return;
+        }
+        self.next_boom_poll = now + BOOM_POLL_EVERY;
+        let check = |pos: [f32; 3], radius: f32| -> bool {
+            let [xy, z] = pack(pos);
+            unsafe {
+                cell(
+                    hook,
+                    id::IS_EXPLOSION_IN_SPHERE,
+                    &[(-1i64) as u64, xy, z, u64::from(radius.to_bits())],
+                ) & 0xFF
+                    != 0
+            }
+        };
+        if let Some((impact, at)) = last_impact
+            && now.saturating_duration_since(at) <= Duration::from_millis(2500)
+            && !self.near_recent_boom(impact, now)
+            && check(impact, 6.0)
+        {
+            self.record_boom(impact, now);
+            shared.push_boom_out(Boom::new(impact, 2, 1.0));
+        } else if ped.valid() {
+            let me = unsafe { coords(hook, ped) };
+            if !self.near_recent_boom(me, now) && check(me, 20.0) {
+                self.record_boom(me, now);
+                shared.push_boom_out(Boom::new(me, 2, 1.0));
+            }
+        }
+    }
+
+    unsafe fn step_pings(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        ped: Entity,
+        my_name: &str,
+        remotes: &HashMap<usize, Remote>,
+        now: Instant,
+    ) {
+        self.pings.retain(|ping| {
+            if now >= ping.until {
+                unsafe { remove_marker(hook, ping.blip) };
+                false
+            } else {
+                true
+            }
+        });
+        let push_ping = |pings: &mut Vec<ActivePing>, name: String, p: [f32; 3], kind: u8| {
+            let colour = match kind {
+                PING_ENEMY => VH_MARKER_COLOUR_RED,
+                PING_VEHICLE => VH_MARKER_COLOUR_YELLOW,
+                _ => VH_MARKER_COLOUR_LIGHT_BLUE,
+            };
+            let blip = unsafe { add_pos_marker(hook, p, VH_MARKER_OBJECTIVE, colour, 0.7) };
+            if pings.len() >= MAX_ACTIVE_PINGS {
+                let old = pings.remove(0);
+                unsafe { remove_marker(hook, old.blip) };
+            }
+            pings.push(ActivePing { name, p, kind, until: now + PING_TTL, blip });
+        };
+        for (_, ping) in shared.take_pings_in() {
+            let who = if ping.n.is_empty() { "Ally".to_string() } else { ping.n };
+            push_ping(&mut self.pings, who, ping.p, ping.k);
+        }
+        if shared.take_ping_request() && ped.valid() {
+            let at = unsafe { coords(hook, ped) };
+            let (origin, dir) = match unsafe { cam_aim_ray(hook, at) } {
+                Some((cp, cd)) => ([cp[0] + cd[0] * 1.5, cp[1] + cd[1] * 1.5, cp[2] + cd[2] * 1.5], cd),
+                None => {
+                    let f = unsafe { forward(hook, ped) };
+                    ([at[0] + f[0] * 0.8, at[1] + f[1] * 0.8, at[2] + 1.2], f)
+                }
+            };
+            let far = [origin[0] + dir[0] * 120.0, origin[1] + dir[1] * 120.0, origin[2] + dir[2] * 120.0];
+            let (pos, hit_ent) = match unsafe { probe_entity(hook, origin, far, ped) } {
+                Some((p, e)) => (p, e.valid().then_some(e)),
+                None => ([origin[0] + dir[0] * 35.0, origin[1] + dir[1] * 35.0, origin[2] + dir[2] * 35.0], None),
+            };
+            let target = hit_ent.or_else(|| unsafe { free_aim_entity(hook) });
+            let kind = if let Some(ent) = target {
+                if let Some(r) = remotes.values().find(|r| r.entity == ent) {
+                    if r.seen.k == entities::VEHICLE { PING_VEHICLE } else { PING_ENEMY }
+                } else if unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &ent.cells()) } & 0xFF != 0 {
+                    PING_VEHICLE
+                } else if unsafe { cell(hook, id::IS_ENTITY_A_PED, &ent.cells()) } & 0xFF != 0 {
+                    PING_ENEMY
+                } else {
+                    PING_POINT
+                }
+            } else {
+                PING_POINT
+            };
+            let who = if my_name.is_empty() { "You".to_string() } else { my_name.to_string() };
+            shared.push_ping_out(Ping::new(&who, pos, kind));
+            push_ping(&mut self.pings, who, pos, kind);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn step_revive(
         &mut self,
         hook: &Hook,
         shared: &Shared,
         cfg: &Config,
         ped: Entity,
+        peers: &[(String, Peer)],
+        my_name: &str,
+        in_cutscene: bool,
+        now: Instant,
+    ) {
+        let my_uid = shared.my_uid();
+        let revives = shared.take_revives_in();
+        if !cfg.story_coop || !cfg.story_revive || !ped.valid() {
+            if self.downed.is_downed() {
+                self.downed.reset();
+                self.downed_secs_left = 0;
+                let [pa, pb] = ped.cells();
+                if ped.valid() {
+                    unsafe {
+                        call(hook, id::FREEZE_ENTITY_POSITION, &[pa, pb, 0]);
+                        call(hook, id::SET_ENTITY_INVINCIBLE, &[pa, pb, 0]);
+                    }
+                }
+            }
+            unsafe { self.clear_revive_prompt(hook) };
+            return;
+        }
+
+        // Handle incoming revive signals targeting us.
+        for (_, rev) in revives {
+            let for_me = rev.target.is_empty() || (!my_uid.is_empty() && rev.target == my_uid);
+            if for_me && self.downed.receive_revive(&rev.n, now) {
+                self.downed_secs_left = 0;
+                let [pa, pb] = ped.cells();
+                unsafe {
+                    call(hook, id::FREEZE_ENTITY_POSITION, &[pa, pb, 0]);
+                    call(hook, id::SET_ENTITY_INVINCIBLE, &[pa, pb, 0]);
+                    clear_tasks(hook, ped);
+                    set_health(hook, ped, 120);
+                    let who = if rev.n.is_empty() { "TEAMMATE" } else { rev.n.as_str() };
+                    show_toast(hook, &format!("REVIVED BY {who}"), 4.0);
+                }
+            }
+        }
+
+        let hp = unsafe { health(hook, ped) };
+        let dead = unsafe { dead_or_dying(hook, ped) };
+        let has_alive_peer = peers.iter().any(|(_, p)| p.alive && p.pf & PF_DOWNED == 0);
+        if !in_cutscene && has_alive_peer && self.downed.can_enter(now) && (hp <= 25 || dead) {
+            self.downed.enter(now);
+            let [pa, pb] = ped.cells();
+            unsafe {
+                if dead && has_native(hook, id::RESURRECT_PED) {
+                    call(hook, id::RESURRECT_PED, &[pa, pb]);
+                }
+                set_health(hook, ped, 25);
+                call(hook, id::SET_ENTITY_INVINCIBLE, &[pa, pb, 1]);
+                call(hook, id::FREEZE_ENTITY_POSITION, &[pa, pb, 1]);
+                if has_native(hook, id::TASK_DUCK) {
+                    call(hook, id::TASK_DUCK, &[pa, pb, 30_000]);
+                }
+                show_toast(hook, "DOWNED! WAIT FOR REVIVE OR PRESS BACKSPACE", 5.0);
+            }
+        }
+
+        match self.downed.step(now) {
+            DownedTick::Active(secs) => {
+                self.downed_secs_left = secs;
+                if let Some(block) = hook.block_game_input {
+                    unsafe { block(VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE) };
+                }
+                // Backspace gives up immediately.
+                if (unsafe { GetAsyncKeyState(0x08) } as u16) & 0x8000 != 0 {
+                    self.downed.give_up(now);
+                    self.downed_secs_left = 0;
+                    let [pa, pb] = ped.cells();
+                    unsafe {
+                        call(hook, id::FREEZE_ENTITY_POSITION, &[pa, pb, 0]);
+                        call(hook, id::SET_ENTITY_INVINCIBLE, &[pa, pb, 0]);
+                        set_health(hook, ped, 0);
+                    }
+                }
+                unsafe { self.clear_revive_prompt(hook) };
+                return;
+            }
+            DownedTick::TimedOut => {
+                self.downed_secs_left = 0;
+                let [pa, pb] = ped.cells();
+                unsafe {
+                    call(hook, id::FREEZE_ENTITY_POSITION, &[pa, pb, 0]);
+                    call(hook, id::SET_ENTITY_INVINCIBLE, &[pa, pb, 0]);
+                    set_health(hook, ped, 0);
+                }
+            }
+            DownedTick::Clear => {
+                self.downed_secs_left = 0;
+            }
+        }
+
+        // Check if a downed teammate is nearby to revive.
+        let my_pos = unsafe { coords(hook, ped) };
+        let nearby_downed = peers
+            .iter()
+            .filter(|(_, p)| p.pf & PF_DOWNED != 0)
+            .map(|(uid, p)| (uid, p, apart(my_pos, p.p)))
+            .filter(|(_, _, d)| *d <= REVIVE_RANGE)
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+
+        let mut pad_a_edge = false;
+        if let Some(get_pad) = hook.get_pad_state {
+            let mut pad = VhPad::default();
+            if unsafe { get_pad(&mut pad) } != 0 {
+                let down = pad.buttons & PAD_A != 0;
+                pad_a_edge = down && !self.prev_pad_a;
+                self.prev_pad_a = down;
+            } else {
+                self.prev_pad_a = false;
+            }
+        }
+        let e_down = (unsafe { GetAsyncKeyState(0x45) } as u16) & 0x8000 != 0;
+        let e_edge = e_down && !self.prev_e_key;
+        self.prev_e_key = e_down;
+
+        if let Some((uid, peer, _)) = nearby_downed {
+            if self.revive_target_uid != *uid {
+                unsafe { self.clear_revive_prompt(hook) };
+                self.revive_target_uid = uid.clone();
+                self.revive_target_name = peer.name.clone();
+                if let Some(prompt_fn) = hook.hud_prompt
+                    && let Ok(label) = CString::new(format!("REVIVE {}", peer.name.replace('\0', "")))
+                {
+                    self.revive_prompt = unsafe { prompt_fn(label.as_ptr() as *const u8) };
+                }
+            }
+            let prompt_pressed = self.revive_prompt > 0
+                && hook
+                    .hud_prompt_pressed
+                    .is_some_and(|f| unsafe { f(self.revive_prompt) != 0 });
+            let debounced = self
+                .revive_sent_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500));
+            if debounced && (prompt_pressed || e_edge || pad_a_edge) {
+                self.revive_sent_at = Some(now);
+                shared.push_revive_out(Revive::new(my_name, uid));
+                unsafe { show_toast(hook, &format!("REVIVING {}...", peer.name), 2.5) };
+            }
+        } else if !self.revive_target_uid.is_empty() || self.revive_prompt > 0 {
+            unsafe { self.clear_revive_prompt(hook) };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn step(
+        &mut self,
+        hook: &Hook,
+        spawner: &mut create::Spawner,
+        stream: &mut Stream,
+        shared: &Shared,
+        cfg: &Config,
+        ped: Entity,
         puppets: &HashMap<String, Puppet>,
+        remotes: &HashMap<usize, Remote>,
+        peers: &[(String, Peer)],
+        last_impact: Option<([f32; 3], Instant)>,
         now: Instant,
     ) {
         let status = shared.status();
         let is_host = status.connected && status.role == "host" && cfg.story_coop;
         let is_client = status.connected && status.role == "client" && cfg.story_coop;
+
+        if status.connected {
+            unsafe { self.step_pings(hook, shared, ped, &status.name, remotes, now) };
+            if cfg.story_coop {
+                unsafe { self.step_explosions(hook, shared, ped, is_host, last_impact, now) };
+            }
+        } else {
+            unsafe { self.cleanup_prompts_and_markers(hook) };
+        }
 
         if is_host {
             if self.paused_local_flow {
@@ -6265,9 +7545,18 @@ impl StoryRuntime {
             }
             self.release_held_saves(hook);
             self.was_in_mission = false;
-            // Never clear the host's own HUD objective line.
             self.shown_objective.clear();
-            unsafe { self.restore_invincible(hook, ped) };
+            self.last_reward_seq = None;
+            if self.waypoint_blip > 0 {
+                unsafe { remove_marker(hook, self.waypoint_blip) };
+                self.waypoint_blip = 0;
+            }
+            self.waypoint_pos = None;
+            unsafe {
+                self.restore_invincible(hook, ped);
+                self.partner.restore(hook, ped);
+                self.step_revive(hook, shared, cfg, ped, peers, &status.name, self.cutscene.is_active(), now);
+            }
             self.rally.reset();
             self.pending_board_until = None;
 
@@ -6312,8 +7601,6 @@ impl StoryRuntime {
                 && (unsafe { cell(hook, id::IS_GAMEPLAY_CAM_RENDERING, &[]) } & 0xFF == 0)
                 && (in_mission || dialogue || faded || fading_out);
 
-            // `IS_ENTITY_PLAYING_ANIM_SCENE` expects a scene handle rather than a ped,
-            // so automatic cutscene detection relies on camera/fade plus manual F9.
             let reading = self.cutscene.update(cine || scripted_cam, faded, false, shared.manual_cutscene(), now);
             if reading.changed {
                 log_line(
@@ -6326,10 +7613,11 @@ impl StoryRuntime {
                 );
             }
 
-            let (pos, hdg, ride) = if ped.valid() {
+            let (pos, hdg, ride, hm, hw, ha, rs) = if ped.valid() {
                 let p = unsafe { coords(hook, ped) };
                 let h = unsafe { heading(hook, ped) };
-                let r = unsafe { vehicle_in(hook, ped) }.map(|car| {
+                let in_car = unsafe { vehicle_in(hook, ped) };
+                let r = in_car.map(|car| {
                     let m = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
                     let vp = unsafe { coords(hook, car) };
                     let vh = unsafe { heading(hook, car) };
@@ -6337,10 +7625,23 @@ impl StoryRuntime {
                     let occ = unsafe { occupied_passenger_mask(hook, car, mp) };
                     HostRide { m, p: vp, h: vh, mp, occ }
                 });
-                (p, h, r)
+                let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) };
+                let weapon = unsafe { weapon_of(hook, ped) };
+                let ammo = unsafe { read_weapon_ammo(hook, ped, weapon) }.map(|(_, tot)| tot).unwrap_or(0);
+                let radio = if in_car.is_some() { unsafe { read_radio(hook) } } else { 0 };
+                (p, h, r, model, weapon, ammo, radio)
             } else {
-                ([0.0; 3], 0.0, None)
+                ([0.0; 3], 0.0, None, 0, 0, 0, 0)
             };
+
+            let wallet = unsafe { read_wallet(hook) };
+            let _ = self.cash.observe(wallet, now);
+            let (rew_seq, rew_amt) = if cfg.story_share_rewards {
+                self.cash.current(now)
+            } else {
+                (0, 0)
+            };
+            let wp = unsafe { read_waypoint(hook) };
 
             let mut st = StoryState {
                 r: "host".into(),
@@ -6356,6 +7657,13 @@ impl StoryRuntime {
                 sp: cfg.effective_stream_port(),
                 ad: false,
                 v: ride,
+                wp,
+                rs,
+                hm,
+                hw,
+                ha,
+                rew_seq,
+                rew_amt,
             };
             let mode = story::desired_stream_mode(cfg, &st);
             st.ad = mode == StreamMode::DialogueAudioOnly;
@@ -6380,6 +7688,7 @@ impl StoryRuntime {
             shared.set_local_story(None);
             self.last_subtitle_count = None;
             self.subtitle_until = None;
+            self.cash.reset();
 
             if !self.paused_local_flow && now >= self.next_flow_try {
                 self.next_flow_try = now + FLOW_RETRY_EVERY;
@@ -6390,8 +7699,6 @@ impl StoryRuntime {
                     log_line(hook, "story: paused local story flow (following host)");
                 }
             }
-            // Prevent local autosaves from overwriting the client's own save
-            // while following the host's mission session.
             if self.paused_local_flow && now >= self.next_save_hold {
                 self.next_save_hold = now + Duration::from_secs(1);
                 if let Some(hold_saves) = hook.hold_game_saves {
@@ -6407,7 +7714,11 @@ impl StoryRuntime {
                     unsafe { clear_hud_objective(hook) };
                     self.shown_objective.clear();
                 }
-                unsafe { self.restore_invincible(hook, ped) };
+                unsafe {
+                    self.restore_invincible(hook, ped);
+                    self.partner.restore(hook, ped);
+                    self.clear_revive_prompt(hook);
+                }
                 self.pending_board_until = None;
                 self.was_in_mission = false;
                 return;
@@ -6443,9 +7754,89 @@ impl StoryRuntime {
                 });
             }
 
+            // Shared GPS waypoint mirror from host.
+            if st.wp != self.waypoint_pos {
+                self.waypoint_pos = st.wp;
+                match st.wp {
+                    Some(wp) => {
+                        if self.waypoint_blip > 0 {
+                            unsafe { move_pos_marker(hook, self.waypoint_blip, wp) };
+                        } else {
+                            self.waypoint_blip = unsafe {
+                                add_pos_marker(hook, wp, VH_MARKER_WAYPOINT, VH_MARKER_COLOUR_GREEN, 1.0)
+                            };
+                        }
+                    }
+                    None => {
+                        if self.waypoint_blip > 0 {
+                            unsafe { remove_marker(hook, self.waypoint_blip) };
+                            self.waypoint_blip = 0;
+                        }
+                    }
+                }
+            }
+
+            // Shared cash payout (ignore pre-existing seq on join).
+            match self.last_reward_seq {
+                None => self.last_reward_seq = Some(st.rew_seq),
+                Some(prev) if st.rew_seq > prev => {
+                    self.last_reward_seq = Some(st.rew_seq);
+                    if cfg.story_share_rewards
+                        && st.rew_amt > 0
+                        && unsafe { add_wallet(hook, st.rew_amt) }
+                    {
+                        unsafe { show_toast(hook, &format!("CO-OP PAYOUT: +${}", st.rew_amt), 4.0) };
+                    }
+                }
+                Some(_) => {}
+            }
+
+            // Weapon & ammo sync (auto during missions when enabled, or manual button).
+            let manual_loadout = shared.take_sync_loadout_request();
+            if ped.valid()
+                && !st.c
+                && st.hw != 0
+                && (manual_loadout || (cfg.story_share_rewards && st.m))
+                && (manual_loadout || now.saturating_duration_since(self.last_weapon_sync) >= Duration::from_secs(3))
+            {
+                self.last_weapon_sync = now;
+                if unsafe { sync_host_weapon_to_client(hook, ped, st.hw, st.ha, manual_loadout) }
+                    && manual_loadout
+                {
+                    unsafe { show_toast(hook, "SYNCED WEAPON FROM HOST", 3.0) };
+                }
+            }
+
+            // Auto-partner Jason/Lucia swap (only safely on foot, alive, not downed/cutscene).
+            let on_foot = ped.valid() && unsafe { vehicle_in(hook, ped) }.is_none();
+            let alive = ped.valid() && !unsafe { dead_or_dying(hook, ped) };
+            let safe_swap = on_foot && alive && !self.downed.is_downed() && !st.c && !st.f;
+            unsafe {
+                self.partner.step(
+                    hook,
+                    spawner,
+                    stream,
+                    ped,
+                    st.hm,
+                    cfg.story_auto_partner,
+                    safe_swap,
+                    now,
+                );
+            }
+
             let want_rally = shared.take_rally_request();
             let want_board = shared.take_board_request();
             let host_car = shared.host_uid().and_then(|u| puppets.get(&u)).and_then(|p| p.ride);
+
+            // Sync car radio when riding inside the host's car.
+            if let (Some(hcar), Some(my_car)) = (host_car, if ped.valid() { unsafe { vehicle_in(hook, ped) } } else { None })
+                && my_car == hcar
+                && st.rs != 0
+                && st.rs != self.last_radio
+            {
+                self.last_radio = st.rs;
+                unsafe { tune_radio(hook, st.rs) };
+            }
 
             if ped.valid() {
                 if want_board {
@@ -6515,6 +7906,8 @@ impl StoryRuntime {
                 }
             }
 
+            unsafe { self.step_revive(hook, shared, cfg, ped, peers, &status.name, st.c || st.f, now) };
+
             if st.c && cfg.stream_cutscenes {
                 if let Some(block) = hook.block_game_input {
                     unsafe { block(VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE) };
@@ -6549,6 +7942,7 @@ impl StoryRuntime {
         shared.set_manual_cutscene(false);
         let _ = shared.take_rally_request();
         let _ = shared.take_board_request();
+        let _ = shared.take_sync_loadout_request();
         shared.set_local_story(None);
         self.release_held_saves(hook);
         if self.paused_local_flow {
@@ -6561,7 +7955,16 @@ impl StoryRuntime {
             unsafe { clear_hud_objective(hook) };
             self.shown_objective.clear();
         }
-        unsafe { self.restore_invincible(hook, ped) };
+        unsafe {
+            self.restore_invincible(hook, ped);
+            self.partner.restore(hook, ped);
+            self.cleanup_prompts_and_markers(hook);
+        }
+        self.downed.reset();
+        self.downed_secs_left = 0;
+        self.cash.reset();
+        self.last_reward_seq = None;
+        self.last_radio = 0;
         self.rally.reset();
         self.pending_board_until = None;
         self.was_in_mission = false;
@@ -6573,6 +7976,131 @@ impl StoryRuntime {
                 s.story_in_cutscene = false;
                 s.story_objective.clear();
             });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_world_overlays(
+        &self,
+        hook: &Hook,
+        shared: &Shared,
+        cfg: &Config,
+        ped: Entity,
+        peers: &[(String, Peer)],
+        now: Instant,
+    ) {
+        let status = shared.status();
+        if !status.connected {
+            return;
+        }
+        let in_cutscene = status.role == "client" && status.story_in_cutscene && cfg.stream_cutscenes;
+        if in_cutscene {
+            return;
+        }
+        let my_pos = if ped.valid() { unsafe { coords(hook, ped) } } else { [0.0; 3] };
+        let host_uid = shared.host_uid();
+
+        if cfg.story_nametags {
+            for (uid, peer) in peers {
+                let head = [peer.p[0], peer.p[1], peer.p[2] + 1.05];
+                let Some((sx, sy)) = (unsafe { screen_coord(hook, head) }) else { continue };
+                let dist = apart(my_pos, peer.p);
+                if dist > 250.0 {
+                    continue;
+                }
+                let badge = if peer.pf & PF_DOWNED != 0 {
+                    "DOWNED"
+                } else if peer.vehicle.is_some() {
+                    "IN CAR"
+                } else if host_uid.as_deref() == Some(uid.as_str()) {
+                    "HOST"
+                } else {
+                    ""
+                };
+                let label = if badge.is_empty() {
+                    format!("{}  {:.0}m", peer.name, dist)
+                } else {
+                    format!("{} [{}] {:.0}m", peer.name, badge, dist)
+                };
+                let tint = if peer.pf & PF_DOWNED != 0 {
+                    ink::BAD
+                } else if host_uid.as_deref() == Some(uid.as_str()) {
+                    ink::ACCENT
+                } else {
+                    ink::TEXT
+                };
+                let w = 0.11;
+                let x = (sx - w * 0.5).clamp(0.01, 0.99 - w);
+                let y = (sy - 0.032).clamp(0.06, 0.92);
+                let hp_frac = (peer.hp.clamp(0, 200) as f32) / 200.0;
+                unsafe {
+                    rect(hook, x, y, w, 0.025, 0x080B_12B8);
+                    text(hook, &label, x + w * 0.5, y + 0.002, 0.011, tint, 1);
+                    rect(hook, x + 0.006, y + 0.019, w - 0.012, 0.003, 0x1E25_33EE);
+                    let bar_col = if peer.pf & PF_DOWNED != 0 {
+                        ink::BAD
+                    } else if hp_frac > 0.4 {
+                        ink::OK
+                    } else {
+                        ink::WARN
+                    };
+                    rect(hook, x + 0.006, y + 0.019, (w - 0.012) * hp_frac, 0.003, bar_col);
+                }
+            }
+
+            for ping in &self.pings {
+                if now >= ping.until {
+                    continue;
+                }
+                let spot = [ping.p[0], ping.p[1], ping.p[2] + 0.9];
+                let Some((sx, sy)) = (unsafe { screen_coord(hook, spot) }) else { continue };
+                let dist = apart(my_pos, ping.p);
+                let (tag, col) = match ping.kind {
+                    PING_ENEMY => ("ENEMY", ink::BAD),
+                    PING_VEHICLE => ("VEHICLE", ink::WARN),
+                    _ => ("PING", ink::ACCENT),
+                };
+                let line = format!("{tag} {:.0}m ({})", dist, ping.name);
+                let w = 0.095;
+                let x = (sx - w * 0.5).clamp(0.01, 0.99 - w);
+                let y = (sy - 0.018).clamp(0.06, 0.92);
+                unsafe {
+                    rect(hook, x, y, w, 0.020, 0x080B_12C8);
+                    rect(hook, x, y, w, 0.002, col);
+                    text(hook, &line, x + w * 0.5, y + 0.004, 0.010, col, 1);
+                }
+            }
+        }
+
+        if self.downed.is_downed() {
+            unsafe {
+                rect(hook, 0.30, 0.72, 0.40, 0.085, 0x1A09_0BE0);
+                rect(hook, 0.30, 0.72, 0.40, 0.003, ink::BAD);
+                text(
+                    hook,
+                    &format!("DOWNED  -  BLEEDOUT IN {}s", self.downed_secs_left),
+                    0.5,
+                    0.735,
+                    0.020,
+                    ink::BAD,
+                    1,
+                );
+                text(hook, "WAIT FOR REVIVE   |   [BACKSPACE] GIVE UP", 0.5, 0.772, 0.012, ink::TEXT, 1);
+            }
+        } else if !self.revive_target_name.is_empty() && self.revive_prompt <= 0 {
+            unsafe {
+                rect(hook, 0.36, 0.80, 0.28, 0.040, 0x080B_12D8);
+                rect(hook, 0.36, 0.80, 0.003, 0.040, ink::OK);
+                text(
+                    hook,
+                    &format!("[E / A] REVIVE {}", self.revive_target_name),
+                    0.5,
+                    0.812,
+                    0.014,
+                    ink::TEXT,
+                    1,
+                );
+            }
         }
     }
 
@@ -7267,7 +8795,138 @@ mod ink {
 // ViceHook heard, the actions carried out, the keyboard kept from the game
 // while it is open, and its boxes and text painted.
 
-unsafe fn menu_frame(hook: &Hook, shared: &Shared, menu: &mut Menu, linger: &mut bool, started: Instant) {
+struct PadMenuState {
+    prev_buttons: u16,
+    repeat_btn: u16,
+    next_repeat: Instant,
+    linger: bool,
+}
+
+impl PadMenuState {
+    fn new() -> PadMenuState {
+        PadMenuState {
+            prev_buttons: 0,
+            repeat_btn: 0,
+            next_repeat: Instant::now(),
+            linger: false,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        menu_open: bool,
+        menu_vk: u32,
+        now: Instant,
+    ) -> (Vec<crate::menu::Input>, bool) {
+        let mut inputs = Vec::new();
+        let Some(get_pad) = hook.get_pad_state else {
+            self.prev_buttons = 0;
+            self.linger = false;
+            return (inputs, false);
+        };
+        let mut pad = VhPad::default();
+        if unsafe { get_pad(&mut pad) } == 0 {
+            self.prev_buttons = 0;
+            self.repeat_btn = 0;
+            self.linger = false;
+            return (inputs, false);
+        }
+        let buttons = pad.buttons;
+        let pressed = buttons & !self.prev_buttons;
+        self.prev_buttons = buttons;
+
+        let push = |out: &mut Vec<crate::menu::Input>, vk: u32, repeat: bool| {
+            out.push(crate::menu::Input::Key { vk, ch: None, ctrl: false, shift: false, repeat });
+        };
+
+        if !menu_open {
+            self.repeat_btn = 0;
+            if buttons & PAD_LB != 0 {
+                if pressed & PAD_LEFT != 0 {
+                    push(&mut inputs, menu_vk, false);
+                    self.linger = true;
+                } else if pressed & PAD_UP != 0 {
+                    let status = shared.status();
+                    if status.enabled && status.role == "host" {
+                        let on = shared.toggle_manual_cutscene();
+                        shared.update(|s| {
+                            s.note = if on {
+                                "Story Co-op: manual cutscene stream ON".into()
+                            } else {
+                                "Story Co-op: manual cutscene stream OFF".into()
+                            };
+                        });
+                    } else if status.enabled && status.role == "client" {
+                        shared.request_rally();
+                    }
+                } else if pressed & PAD_DOWN != 0 {
+                    let status = shared.status();
+                    if status.enabled {
+                        shared.request_ping();
+                    }
+                }
+            }
+            let keep_block = self.linger && (buttons & (PAD_A | PAD_B | PAD_LEFT | PAD_LB) != 0);
+            self.linger = keep_block;
+            return (inputs, keep_block);
+        }
+
+        // Menu open: D-Pad with repeat, LB/RB tabs, A confirm, B close.
+        let nav_map = [
+            (PAD_UP, crate::menu::vk::UP),
+            (PAD_DOWN, crate::menu::vk::DOWN),
+            (PAD_LEFT, crate::menu::vk::LEFT),
+            (PAD_RIGHT, crate::menu::vk::RIGHT),
+        ];
+        let mut active_nav = 0u16;
+        for (bit, vk) in nav_map {
+            if pressed & bit != 0 {
+                push(&mut inputs, vk, false);
+                self.repeat_btn = bit;
+                self.next_repeat = now + Duration::from_millis(350);
+                active_nav = bit;
+                break;
+            } else if buttons & bit != 0 && self.repeat_btn == bit {
+                active_nav = bit;
+                if now >= self.next_repeat {
+                    push(&mut inputs, vk, true);
+                    self.next_repeat = now + Duration::from_millis(110);
+                }
+                break;
+            }
+        }
+        if active_nav == 0 {
+            self.repeat_btn = 0;
+        }
+        if pressed & PAD_LB != 0 {
+            push(&mut inputs, crate::menu::vk::Q, false);
+        }
+        if pressed & PAD_RB != 0 {
+            push(&mut inputs, crate::menu::vk::E, false);
+        }
+        if pressed & PAD_A != 0 {
+            push(&mut inputs, crate::menu::vk::ENTER, false);
+            self.linger = true;
+        }
+        if pressed & PAD_B != 0 {
+            push(&mut inputs, crate::menu::vk::ESC, false);
+            self.linger = true;
+        }
+        (inputs, true)
+    }
+}
+
+unsafe fn menu_frame(
+    hook: &Hook,
+    shared: &Shared,
+    menu: &mut Menu,
+    linger: &mut bool,
+    pad_menu: &mut PadMenuState,
+    started: Instant,
+    now: Instant,
+) {
     let Some(live) = LIVE.get() else { return };
     let mut cfg = live.config();
     let menu_vk = match crate::config::key_code(&cfg.menu_key) {
@@ -7279,7 +8938,11 @@ unsafe fn menu_frame(hook: &Hook, shared: &Shared, menu: &mut Menu, linger: &mut
     let status = shared.status();
     let peers: Vec<String> = shared.peers().into_iter().map(|(_, peer)| peer.name).collect();
 
-    for key in crate::input::take() {
+    let mut events = crate::input::take();
+    let (pad_events, pad_blocking) = pad_menu.poll(hook, shared, menu.is_open(), menu_vk, now);
+    events.extend(pad_events);
+
+    for key in events {
         let view = View {
             status: &status,
             cfg: &cfg,
@@ -7296,15 +8959,15 @@ unsafe fn menu_frame(hook: &Hook, shared: &Shared, menu: &mut Menu, linger: &mut
     }
     crate::input::set_capture(menu.is_open());
 
-    // The keyboard is the menu's while it is open, and stays so until the keys
-    // that closed it are let go: the Enter that joined is not the game's.
+    // The keyboard and controller nav stay ours while the menu is open, and
+    // until the buttons that closed it are released.
     let held = [crate::menu::vk::ESC, crate::menu::vk::ENTER, crate::menu::vk::BACK, menu_vk]
         .into_iter()
         .any(crate::input::held);
-    let blocking = menu.is_open() || (*linger && held);
-    *linger = blocking;
+    let blocking = menu.is_open() || (*linger && held) || pad_blocking;
+    *linger = menu.is_open() || (*linger && held);
     if blocking && let Some(block) = hook.block_game_input {
-        unsafe { block(VH_BLOCK_KEYBOARD) };
+        unsafe { block(VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV) };
     }
 
     let view = View {
@@ -7370,6 +9033,31 @@ fn act(shared: &Shared, live: &Live, action: Action) {
             cfg.story_auto_rally = on;
             live.save(&cfg);
         }
+        Action::StoryAutoPartner(on) => {
+            let mut cfg = live.config();
+            cfg.story_auto_partner = on;
+            live.save(&cfg);
+        }
+        Action::StoryRevive(on) => {
+            let mut cfg = live.config();
+            cfg.story_revive = on;
+            live.save(&cfg);
+        }
+        Action::StoryShareRewards(on) => {
+            let mut cfg = live.config();
+            cfg.story_share_rewards = on;
+            live.save(&cfg);
+        }
+        Action::StoryNametags(on) => {
+            let mut cfg = live.config();
+            cfg.story_nametags = on;
+            live.save(&cfg);
+        }
+        Action::StorySyncProps(on) => {
+            let mut cfg = live.config();
+            cfg.story_sync_props = on;
+            live.save(&cfg);
+        }
         Action::StoryEntMax(n) => {
             let mut cfg = live.config();
             cfg.story_ent_max = n;
@@ -7387,6 +9075,7 @@ fn act(shared: &Shared, live: &Live, action: Action) {
         }
         Action::RallyToHost => shared.request_rally(),
         Action::BoardHostVehicle => shared.request_board(),
+        Action::SyncHostLoadout => shared.request_sync_loadout(),
         Action::Copy(text) => {
             crate::input::set_clipboard(&text);
         }

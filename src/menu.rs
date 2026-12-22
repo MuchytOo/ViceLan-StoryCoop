@@ -85,6 +85,12 @@ pub enum Action {
     StreamQuality(config::StreamQuality),
     StoryAutoRally(bool),
     StoryEntMax(usize),
+    StoryAutoPartner(bool),
+    StoryRevive(bool),
+    StoryShareRewards(bool),
+    StoryNametags(bool),
+    StorySyncProps(bool),
+    SyncHostLoadout,
     ToggleForceCutscene,
     RallyToHost,
     BoardHostVehicle,
@@ -221,6 +227,12 @@ enum Item {
     StreamQuality,
     StoryAutoRally,
     StoryEntMax,
+    StoryAutoPartner,
+    StoryRevive,
+    StoryShareRewards,
+    StoryNametags,
+    StorySyncProps,
+    SyncHostLoadout,
     ToggleForceCutscene,
     RallyToHost,
     BoardHostVehicle,
@@ -443,6 +455,11 @@ impl Menu {
             }
             Item::StreamQuality => out.push(Action::StreamQuality(view.cfg.stream_quality.step(step))),
             Item::StoryAutoRally => out.push(Action::StoryAutoRally(!view.cfg.story_auto_rally)),
+            Item::StoryAutoPartner => out.push(Action::StoryAutoPartner(!view.cfg.story_auto_partner)),
+            Item::StoryRevive => out.push(Action::StoryRevive(!view.cfg.story_revive)),
+            Item::StoryShareRewards => out.push(Action::StoryShareRewards(!view.cfg.story_share_rewards)),
+            Item::StoryNametags => out.push(Action::StoryNametags(!view.cfg.story_nametags)),
+            Item::StorySyncProps => out.push(Action::StorySyncProps(!view.cfg.story_sync_props)),
             Item::StoryEntMax => {
                 let n = (view.cfg.story_ent_max as i32 + step).clamp(4, 64) as usize;
                 out.push(Action::StoryEntMax(n));
@@ -474,7 +491,16 @@ impl Menu {
             | Item::StreamCutscenes
             | Item::StreamDialogueAudio
             | Item::StreamQuality
-            | Item::StoryAutoRally => self.adjust(item, 1, view, out),
+            | Item::StoryAutoRally
+            | Item::StoryAutoPartner
+            | Item::StoryRevive
+            | Item::StoryShareRewards
+            | Item::StoryNametags
+            | Item::StorySyncProps => self.adjust(item, 1, view, out),
+            Item::SyncHostLoadout => {
+                out.push(Action::SyncHostLoadout);
+                self.say("syncing host weapon & ammo...", ink::DIM);
+            }
             Item::ToggleForceCutscene => {
                 out.push(Action::ToggleForceCutscene);
                 self.say(
@@ -749,6 +775,24 @@ impl Menu {
                     tint: ink::ACCENT,
                 });
                 lines.push(Line::Item {
+                    item: Item::StoryAutoPartner,
+                    label: "Auto partner (Jason/Lucia)".into(),
+                    value: on_off(view.cfg.story_auto_partner).into(),
+                    tint: if view.cfg.story_auto_partner { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
+                    item: Item::StoryRevive,
+                    label: "Downed & revive co-op".into(),
+                    value: on_off(view.cfg.story_revive).into(),
+                    tint: if view.cfg.story_revive { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
+                    item: Item::StoryShareRewards,
+                    label: "Share cash & weapons".into(),
+                    value: on_off(view.cfg.story_share_rewards).into(),
+                    tint: if view.cfg.story_share_rewards { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
                     item: Item::StoryAutoRally,
                     label: "Auto-rally after cutscenes".into(),
                     value: on_off(view.cfg.story_auto_rally).into(),
@@ -781,13 +825,19 @@ impl Menu {
                             label: "BOARD HOST VEHICLE".into(),
                             danger: false,
                         });
+                        lines.push(Line::Button {
+                            item: Item::SyncHostLoadout,
+                            label: "SYNC WEAPONS FROM HOST".into(),
+                            danger: false,
+                        });
                     }
                 }
                 lines.push(Line::Text(
                     format!(
-                        "{} cutscene stream   {} rally to host   stream port {}",
+                        "{} cutscene   {} rally   {} ping   port {}",
                         view.cfg.cutscene_key.to_ascii_uppercase(),
                         view.cfg.rally_key.to_ascii_uppercase(),
+                        view.cfg.ping_key.to_ascii_uppercase(),
                         view.cfg.effective_stream_port()
                     ),
                     ink::MUTED,
@@ -826,6 +876,18 @@ impl Menu {
                     tint: if view.cfg.entities { ink::OK } else { ink::MUTED },
                 });
                 lines.push(Line::Item {
+                    item: Item::StoryNametags,
+                    label: "3D nametags & pings".into(),
+                    value: on_off(view.cfg.story_nametags).into(),
+                    tint: if view.cfg.story_nametags { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
+                    item: Item::StorySyncProps,
+                    label: "Sync mission props".into(),
+                    value: on_off(view.cfg.story_sync_props).into(),
+                    tint: if view.cfg.story_sync_props { ink::OK } else { ink::MUTED },
+                });
+                lines.push(Line::Item {
                     item: Item::EntMax,
                     label: "Peds and cars shared".into(),
                     value: view.cfg.ent_max.to_string(),
@@ -834,9 +896,10 @@ impl Menu {
                 lines.push(Line::Text("Fewer shared peds and cars: lighter for the others.".into(), ink::MUTED));
                 lines.push(Line::Text(
                     format!(
-                        "Menu {}    Status line {}    Players: hold {}",
+                        "Menu {}  HUD {}  Ping {}  Players {}  Pad LB+Left",
                         view.cfg.menu_key.to_ascii_uppercase(),
                         view.cfg.hud_key.to_ascii_uppercase(),
+                        view.cfg.ping_key.to_ascii_uppercase(),
                         view.cfg.players_key.to_ascii_uppercase()
                     ),
                     ink::MUTED,
@@ -850,14 +913,53 @@ impl Menu {
 
     /// The panel, as boxes and text.  Nothing when it is closed.
     pub fn draw(&self, view: &View) -> Vec<Draw> {
+        const MAX_BODY: f32 = 0.62;
         let mut out = Vec::new();
         if !self.open {
             return out;
         }
         let lines = self.lines(view);
-        let body: f32 = lines.iter().map(Line::height).sum::<f32>() + 0.016;
+        let items: Vec<Item> = lines.iter().filter_map(Line::item).collect();
+        let sel_idx = self.row.min(items.len().saturating_sub(1));
+        let picked = items.get(sel_idx).copied();
+        let sel_line_idx = picked.and_then(|p| lines.iter().position(|l| l.item() == Some(p))).unwrap_or(0);
+
+        let full_body: f32 = lines.iter().map(Line::height).sum::<f32>() + 0.016;
+        let (start, end, body_h) = if full_body <= MAX_BODY {
+            (0, lines.len(), full_body)
+        } else {
+            let budget = MAX_BODY - 0.016;
+            let mut s = 0usize;
+            let mut e = 0usize;
+            let mut sum = 0.0f32;
+            for (i, line) in lines.iter().enumerate() {
+                if sum + line.height() > budget && e > s {
+                    break;
+                }
+                sum += line.height();
+                e = i + 1;
+            }
+            while sel_line_idx >= e && e < lines.len() {
+                sum += lines[e].height();
+                e += 1;
+                while sum > budget && s < sel_line_idx {
+                    sum -= lines[s].height();
+                    s += 1;
+                }
+            }
+            while sel_line_idx < s && s > 0 {
+                s -= 1;
+                sum += lines[s].height();
+                while sum > budget && e > sel_line_idx + 1 {
+                    e -= 1;
+                    sum -= lines[e].height();
+                }
+            }
+            (s, e, (sum + 0.016).min(MAX_BODY))
+        };
+
         let note = self.note.as_ref().filter(|(_, _, until)| view.ms < *until);
-        let height = HEAD + TABBAR + body + if note.is_some() { TEXT_ROW } else { 0.0 } + FOOT;
+        let height = HEAD + TABBAR + body_h + if note.is_some() { TEXT_ROW } else { 0.0 } + FOOT;
 
         rect(&mut out, X, Y, W, height, ink::PANEL);
         rect(&mut out, X, Y, W, HEAD, ink::HEADER);
@@ -881,15 +983,19 @@ impl Menu {
         }
         rect(&mut out, X, top + TABBAR, W, 0.0012, ink::LINE);
 
-        // The lines.
-        let items: Vec<Item> = lines.iter().filter_map(Line::item).collect();
-        let picked = items.get(self.row.min(items.len().saturating_sub(1))).copied();
+        // Visible lines inside scrollable viewport.
         let mut y = top + TABBAR + 0.008;
-        for line in &lines {
+        if start > 0 {
+            text(&mut out, "^", X + W - PAD * 0.6, top + TABBAR + 0.002, 0.011, ink::ACCENT, 2);
+        }
+        for line in &lines[start..end] {
             self.paint(&mut out, line, y, picked, view);
             y += line.height();
         }
-        y += 0.008;
+        if end < lines.len() {
+            text(&mut out, "v", X + W - PAD * 0.6, top + TABBAR + body_h - 0.015, 0.011, ink::ACCENT, 2);
+        }
+        y = top + TABBAR + body_h;
         if let Some((note, tint, _)) = note {
             text(&mut out, &clip(note, 52), X + PAD, y + (TEXT_ROW - 0.015) * 0.5, 0.015, *tint, 0);
             y += TEXT_ROW;
@@ -1213,7 +1319,22 @@ mod tests {
             press(&mut menu, &host, &[key(vk::DOWN), key(vk::DOWN), key(vk::DOWN), key(vk::RIGHT)]),
             vec![Action::StreamQuality(config::StreamQuality::High)]
         );
-        // Host button at bottom (UP wraps to last item).
+        // Auto-partner row (5th row -> index 4).
+        assert_eq!(
+            press(&mut menu, &host, &[key(vk::DOWN), key(vk::ENTER)]),
+            vec![Action::StoryAutoPartner(false)]
+        );
+        // Revive row (6th row -> index 5).
+        assert_eq!(
+            press(&mut menu, &host, &[key(vk::DOWN), key(vk::ENTER)]),
+            vec![Action::StoryRevive(false)]
+        );
+        // Rewards row (7th row -> index 6).
+        assert_eq!(
+            press(&mut menu, &host, &[key(vk::DOWN), key(vk::ENTER)]),
+            vec![Action::StoryShareRewards(false)]
+        );
+        // Host button at bottom (index 9: 3 downs from index 6).
         assert_eq!(
             press(&mut menu, &host, &[key(vk::DOWN), key(vk::DOWN), key(vk::DOWN), key(vk::ENTER)]),
             vec![Action::ToggleForceCutscene]
@@ -1227,6 +1348,8 @@ mod tests {
         let mut cli_menu = Menu::new();
         press(&mut cli_menu, &cli, &[key(F7), key(vk::E)]);
         assert_eq!(cli_menu.tab(), Tab::Story);
+        // UP wraps to last client button (SyncHostLoadout -> BoardHostVehicle -> RallyToHost).
+        assert_eq!(press(&mut cli_menu, &cli, &[key(vk::UP), key(vk::ENTER)]), vec![Action::SyncHostLoadout]);
         assert_eq!(press(&mut cli_menu, &cli, &[key(vk::UP), key(vk::ENTER)]), vec![Action::BoardHostVehicle]);
         assert_eq!(press(&mut cli_menu, &cli, &[key(vk::UP), key(vk::ENTER)]), vec![Action::RallyToHost]);
     }
@@ -1246,6 +1369,25 @@ mod tests {
                 }
             }
             press(&mut menu, &world, &[key(vk::E)]);
+        }
+
+        for role in ["host", "client"] {
+            let mut w = World::new();
+            w.status.enabled = true;
+            w.status.connected = true;
+            w.status.role = role.into();
+            w.status.story_in_mission = true;
+            w.status.story_objective = "Test objective".into();
+            w.status.stream_status = "Streaming 30 fps".into();
+            let mut m = Menu::new();
+            press(&mut m, &w, &[key(F7), key(vk::E), key(vk::E)]);
+            // Also scroll to bottom item to verify viewport scrolling stays on screen.
+            press(&mut m, &w, &[key(vk::UP)]);
+            for d in m.draw(&w.view()) {
+                if let Draw::Rect { x, y, w: rw, h, .. } = d {
+                    assert!(x >= 0.0 && y >= 0.0 && x + rw <= 1.0 && y + h <= 1.0, "{role}: {d:?}");
+                }
+            }
         }
     }
 }

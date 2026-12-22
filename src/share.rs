@@ -2,14 +2,14 @@
 //! the script fiber, read by the net thread) and the other players' (the other
 //! way round), plus what the HUD shows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::entities::Seen;
 use crate::proto::{Gun, Ride, Shot, World};
-use crate::story::{Hit, StoryState};
+use crate::story::{Boom, Hit, Ping, Revive, StoryState};
 
 /// How long the host's neighbourhood stays usable without a new packet.
 const REMOTES_ALIVE: Duration = Duration::from_secs(2);
@@ -20,6 +20,8 @@ const STORY_ALIVE: Duration = Duration::from_secs(5);
 /// How many rounds may wait in either direction.  A burst is a dozen; past
 /// this the oldest is dropped rather than the queue growing without end.
 const MAX_SHOTS: usize = 96;
+/// Max queued tactical pings, revives, or explosion events.
+const MAX_EVENTS: usize = 16;
 
 /// Latest decoded cutscene video frame received from the host.
 #[derive(Debug, Clone)]
@@ -32,7 +34,7 @@ pub struct VideoFrame {
 }
 
 /// The local player, as the fiber last saw it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Local {
     pub p: [f32; 3],
     pub h: f32,
@@ -46,6 +48,14 @@ pub struct Local {
     /// The model this player is (`GET_ENTITY_MODEL`), so the other side draws
     /// the same character; `0` when unknown.
     pub model: u64,
+    /// Combat/downed bitflags (`proto::PF_*`).
+    pub pf: u8,
+    /// Local vehicle license plate (if in a vehicle).
+    pub plate: String,
+    /// Local vehicle installed parts (up to 24).
+    pub veh_parts: Vec<u32>,
+    /// Local ped worn asset keys (up to 24).
+    pub outfit: Vec<[u8; 12]>,
 }
 
 /// Another player, as their packets describe them.
@@ -63,6 +73,14 @@ pub struct Peer {
     pub gun: Gun,
     /// The character this peer plays, `0` when the packet did not say.
     pub model: u64,
+    /// Combat/downed bitflags (`proto::PF_*`).
+    pub pf: u8,
+    /// Peer vehicle license plate.
+    pub plate: String,
+    /// Peer vehicle installed parts.
+    pub veh_parts: Vec<u32>,
+    /// Peer ped worn asset keys.
+    pub outfit: Vec<[u8; 12]>,
 }
 
 /// What the HUD says.
@@ -133,6 +151,8 @@ pub struct Shared {
     story: Mutex<Option<(StoryState, Instant)>>,
     /// Peer UID of the lobby host, learned from packets with `r == "host"`.
     host_uid: Mutex<Option<String>>,
+    /// This client's own lobby `player_uid` (for matching incoming `Revive.target`).
+    my_uid: Mutex<String>,
     peers: Mutex<HashMap<String, Peer>>,
     status: Mutex<Status>,
     /// Queued menu actions, taken by the net thread.
@@ -148,12 +168,22 @@ pub struct Shared {
     hits_out: Mutex<Vec<Hit>>,
     /// Hits received by the host from clients against replicated host entities.
     hits_in: Mutex<Vec<(String, Hit)>>,
+    pings_out: Mutex<VecDeque<Ping>>,
+    pings_in: Mutex<VecDeque<(String, Ping)>>,
+    revives_out: Mutex<VecDeque<Revive>>,
+    revives_in: Mutex<VecDeque<(String, Revive)>>,
+    booms_out: Mutex<VecDeque<Boom>>,
+    booms_in: Mutex<VecDeque<(String, Boom)>>,
     /// Manual cutscene stream override on the host (never bumps session epoch).
     manual_cutscene: AtomicBool,
     /// One-shot rally request on the client (never bumps session epoch).
     rally_requested: AtomicBool,
     /// One-shot board host vehicle request on the client (never bumps epoch).
     board_requested: AtomicBool,
+    /// One-shot ping request from keyboard/controller.
+    ping_requested: AtomicBool,
+    /// One-shot weapon sync request from client Story menu.
+    sync_loadout_requested: AtomicBool,
     /// Latest decoded video frame from the host's cutscene stream.
     video_frame: Mutex<Option<VideoFrame>>,
 }
@@ -175,6 +205,7 @@ impl Shared {
             local_story: Mutex::new(None),
             story: Mutex::new(None),
             host_uid: Mutex::new(None),
+            my_uid: Mutex::new(String::new()),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
@@ -183,9 +214,17 @@ impl Shared {
             shots: Mutex::new(Vec::new()),
             hits_out: Mutex::new(Vec::new()),
             hits_in: Mutex::new(Vec::new()),
+            pings_out: Mutex::new(VecDeque::new()),
+            pings_in: Mutex::new(VecDeque::new()),
+            revives_out: Mutex::new(VecDeque::new()),
+            revives_in: Mutex::new(VecDeque::new()),
+            booms_out: Mutex::new(VecDeque::new()),
+            booms_in: Mutex::new(VecDeque::new()),
             manual_cutscene: AtomicBool::new(false),
             rally_requested: AtomicBool::new(false),
             board_requested: AtomicBool::new(false),
+            ping_requested: AtomicBool::new(false),
+            sync_loadout_requested: AtomicBool::new(false),
             video_frame: Mutex::new(None),
         }
     }
@@ -254,7 +293,7 @@ impl Shared {
     }
 
     pub fn local(&self) -> Option<Local> {
-        self.local.lock().ok().and_then(|l| *l)
+        self.local.lock().ok().and_then(|l| l.clone())
     }
 
     /// The world this player's own game has, as the fiber last read it.
@@ -376,6 +415,16 @@ impl Shared {
         self.host_uid.lock().ok().and_then(|s| s.clone())
     }
 
+    pub fn set_my_uid(&self, uid: &str) {
+        if let Ok(mut slot) = self.my_uid.lock() {
+            *slot = uid.to_string();
+        }
+    }
+
+    pub fn my_uid(&self) -> String {
+        self.my_uid.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
     pub fn clear_host_uid(&self) {
         if let Ok(mut slot) = self.host_uid.lock() {
             *slot = None;
@@ -408,6 +457,84 @@ impl Shared {
         self.hits_in.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     }
 
+    pub fn push_ping_out(&self, ping: Ping) {
+        if let Ok(mut q) = self.pings_out.lock() {
+            if q.len() >= MAX_EVENTS {
+                q.pop_front();
+            }
+            q.push_back(ping);
+        }
+    }
+
+    pub fn take_pings_out(&self) -> Vec<Ping> {
+        self.pings_out.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+
+    pub fn push_ping_in(&self, from: &str, ping: Ping) {
+        if let Ok(mut q) = self.pings_in.lock() {
+            if q.len() >= MAX_EVENTS {
+                q.pop_front();
+            }
+            q.push_back((from.to_string(), ping));
+        }
+    }
+
+    pub fn take_pings_in(&self) -> Vec<(String, Ping)> {
+        self.pings_in.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+
+    pub fn push_revive_out(&self, revive: Revive) {
+        if let Ok(mut q) = self.revives_out.lock() {
+            if q.len() >= MAX_EVENTS {
+                q.pop_front();
+            }
+            q.push_back(revive);
+        }
+    }
+
+    pub fn take_revives_out(&self) -> Vec<Revive> {
+        self.revives_out.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+
+    pub fn push_revive_in(&self, from: &str, revive: Revive) {
+        if let Ok(mut q) = self.revives_in.lock() {
+            if q.len() >= MAX_EVENTS {
+                q.pop_front();
+            }
+            q.push_back((from.to_string(), revive));
+        }
+    }
+
+    pub fn take_revives_in(&self) -> Vec<(String, Revive)> {
+        self.revives_in.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+
+    pub fn push_boom_out(&self, boom: Boom) {
+        if let Ok(mut q) = self.booms_out.lock() {
+            if q.len() >= MAX_EVENTS {
+                q.pop_front();
+            }
+            q.push_back(boom);
+        }
+    }
+
+    pub fn take_booms_out(&self) -> Vec<Boom> {
+        self.booms_out.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+
+    pub fn push_boom_in(&self, from: &str, boom: Boom) {
+        if let Ok(mut q) = self.booms_in.lock() {
+            if q.len() >= MAX_EVENTS {
+                q.pop_front();
+            }
+            q.push_back((from.to_string(), boom));
+        }
+    }
+
+    pub fn take_booms_in(&self) -> Vec<(String, Boom)> {
+        self.booms_in.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+
     pub fn manual_cutscene(&self) -> bool {
         self.manual_cutscene.load(Ordering::Relaxed)
     }
@@ -434,6 +561,22 @@ impl Shared {
 
     pub fn take_board_request(&self) -> bool {
         self.board_requested.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn request_ping(&self) {
+        self.ping_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_ping_request(&self) -> bool {
+        self.ping_requested.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn request_sync_loadout(&self) {
+        self.sync_loadout_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_sync_loadout_request(&self) -> bool {
+        self.sync_loadout_requested.swap(false, Ordering::Relaxed)
     }
 
     pub fn set_video_frame(&self, width: u32, height: u32, bgra: Vec<u32>) {
@@ -467,8 +610,22 @@ impl Shared {
             .unwrap_or(false)
     }
 
-    pub fn upsert_peer(&self, uid: &str, peer: Peer) {
+    pub fn upsert_peer(&self, uid: &str, mut peer: Peer) {
         if let Ok(mut peers) = self.peers.lock() {
+            if let Some(prev) = peers.get(uid) {
+                let same_car = prev.vehicle.map(|v| v.m) == peer.vehicle.map(|v| v.m) && peer.vehicle.is_some();
+                if same_car {
+                    if peer.plate.is_empty() {
+                        peer.plate = prev.plate.clone();
+                    }
+                    if peer.veh_parts.is_empty() {
+                        peer.veh_parts = prev.veh_parts.clone();
+                    }
+                }
+                if peer.outfit.is_empty() {
+                    peer.outfit = prev.outfit.clone();
+                }
+            }
             peers.insert(uid.to_string(), peer);
         }
     }
@@ -522,6 +679,10 @@ mod tests {
             vehicle: None,
             gun: Gun::default(),
             model: 0,
+            pf: 0,
+            plate: String::new(),
+            veh_parts: Vec::new(),
+            outfit: Vec::new(),
         }
     }
 
@@ -617,6 +778,10 @@ mod tests {
             vehicle: None,
             gun: Gun::default(),
             model: 0,
+            pf: 0,
+            plate: String::new(),
+            veh_parts: Vec::new(),
+            outfit: Vec::new(),
         }));
         assert_eq!(s.local().unwrap().p, [1.0, 2.0, 3.0]);
         s.set_local(None);
@@ -686,6 +851,12 @@ mod tests {
         s.request_board();
         assert!(s.take_board_request());
         assert!(!s.take_board_request());
+        s.request_ping();
+        assert!(s.take_ping_request());
+        assert!(!s.take_ping_request());
+        s.request_sync_loadout();
+        assert!(s.take_sync_loadout_request());
+        assert!(!s.take_sync_loadout_request());
         assert_eq!(s.epoch(), ep, "story flags must not disconnect the lobby");
 
         assert!(!s.video_fresh(Duration::from_secs(1)));
@@ -696,5 +867,55 @@ mod tests {
         assert!(s.take_video_frame_if_newer(1).is_none());
         s.clear_video_frame();
         assert!(!s.video_fresh(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn ping_revive_boom_queues_and_peer_preservation() {
+        let s = Shared::new();
+        s.set_my_uid("u-123");
+        assert_eq!(s.my_uid(), "u-123");
+
+        let pg = Ping::new("Lucia", [1.0, 2.0, 3.0], 1);
+        s.push_ping_out(pg.clone());
+        assert_eq!(s.take_pings_out(), vec![pg.clone()]);
+        s.push_ping_in("u-2", pg.clone());
+        assert_eq!(s.take_pings_in(), vec![("u-2".into(), pg)]);
+
+        let rv = Revive::new("Jason", "u-123");
+        s.push_revive_out(rv.clone());
+        assert_eq!(s.take_revives_out(), vec![rv.clone()]);
+        s.push_revive_in("u-2", rv.clone());
+        assert_eq!(s.take_revives_in(), vec![("u-2".into(), rv)]);
+
+        let bm = Boom::new([3.0, 4.0, 5.0], 2, 1.0);
+        s.push_boom_out(bm);
+        assert_eq!(s.take_booms_out(), vec![bm]);
+        s.push_boom_in("u-2", bm);
+        assert_eq!(s.take_booms_in(), vec![("u-2".into(), bm)]);
+
+        let mut p1 = peer("Jason");
+        p1.vehicle = Some(Ride::driver(0x1111, [0.0; 3], 0.0, 3));
+        p1.plate = "ABC  123".into();
+        p1.veh_parts = vec![7, 8];
+        p1.outfit = vec![[1; 12]];
+        s.upsert_peer("u-1", p1);
+
+        // Same car, throttled empty plate/parts/outfit -> preserved.
+        let mut p2 = peer("Jason");
+        p2.vehicle = Some(Ride::driver(0x1111, [1.0, 0.0, 0.0], 0.0, 3));
+        s.upsert_peer("u-1", p2);
+        let kept = s.peers()[0].1.clone();
+        assert_eq!(kept.plate, "ABC  123");
+        assert_eq!(kept.veh_parts, vec![7, 8]);
+        assert_eq!(kept.outfit, vec![[1; 12]]);
+
+        // Different car -> plate and parts cleared, outfit still kept.
+        let mut p3 = peer("Jason");
+        p3.vehicle = Some(Ride::driver(0x2222, [2.0, 0.0, 0.0], 0.0, 3));
+        s.upsert_peer("u-1", p3);
+        let switched = s.peers()[0].1.clone();
+        assert!(switched.plate.is_empty());
+        assert!(switched.veh_parts.is_empty());
+        assert_eq!(switched.outfit, vec![[1; 12]]);
     }
 }

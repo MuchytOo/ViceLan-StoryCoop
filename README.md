@@ -57,17 +57,24 @@ does not walk, drive or fire on the keys it reads.
 |---|---|
 | **HOST** | Your name, port (7777), max players, lobby code (kept from one session to the next, so the others come back with the same code after a restart), **HOST A GAME**. While hosting: the address and code to share, the state of the lobby, **STOP HOSTING**. |
 | **JOIN** | Your name, the host's address (`192.168.1.20`; port 7777 is assumed), the lobby code, **JOIN**. While joined: the server, the state, **LEAVE THE LOBBY**. |
-| **STORY** | Story Co-op toggle, cutscene streaming, mission dialogue audio, stream quality (`low` / `medium` / `high`), auto-rally, mission entity budget (`4..64`), plus Host **Force cutscene stream (End)** or Client **Rally to host (F12)** / **Board host vehicle**. |
+| **STORY** | Story Co-op toggle, cutscene streaming, mission dialogue audio, stream quality (`low` / `medium` / `high`: 24 / 30 / 40 fps), auto-partner Jason/Lucia, downed & revive, share cash & weapons, auto-rally, mission entity budget (`4..64`), plus Host **Force cutscene stream (End)** or Client **Rally to host (F12)** / **Board host vehicle** / **Sync weapons from host**. |
 | **PLAYERS** | Who is in the lobby. |
-| **OPTIONS** | The status line, sharing the host's street, how many of its peds and cars are shared. |
+| **OPTIONS** | The status line, sharing the host's street, 3D nametags & pings, mission props sync, how many of its peds and cars are shared. |
 
 Typing works with any keyboard layout. On AZERTY the top row types digits
 without Shift and the `;.` key types the dot, so an address goes in as is.
 
 Outside the menu: **F3** (`hud_key`) hides the status line at the top of the
 screen, holding **Alt** (`players_key`) shows who is in the lobby, **End**
-toggles manual cutscene streaming on the host (`cutscene_key`), and **F12**
-rallies a client to the host or into a free passenger seat (`rally_key`).
+toggles manual cutscene streaming on the host (`cutscene_key`), **F12**
+rallies a client to the host or into a free passenger seat (`rally_key`),
+and **B** drops a tactical world ping (`ping_key`).
+
+**Xbox / PlayStation controllers**: hold **LB** and press **DPad Left** to
+open/close the menu, **LB+DPad Up** to toggle cutscene streaming (host) or
+rally to host (client), and **LB+DPad Down** to ping. Inside the menu:
+**DPad** moves/adjusts, **LB/RB** switch tabs, **A/Cross** confirms, **B/Circle**
+goes back or closes.
 
 ## Story Co-op
 
@@ -75,18 +82,37 @@ Everything runs inside `ViceLAN.asi` with no external helper apps. Play over
 LAN or a direct VPN (Radmin VPN, ZeroTier, Tailscale):
 
 - **Authoritative host**: only the host's story flow advances. Clients pause
-  their own story flow automatically, mirror the host's HUD objective text and
-  color-coded mission markers (yellow vehicle, red hostile, green other, blue
-  host), prioritize mission entities (`story_ent_max`, default 40, up to 64, within 180 m),
-  ride inside the host's vehicle as passengers without evicting story NPCs, and
-  relay weapon damage (`h`) to the host so both players fight mission enemies
-  together.
+  their own story flow automatically, mirror the host's HUD objective text,
+  GPS waypoint, and color-coded mission markers (yellow vehicle, red hostile,
+  green other, blue host), prioritize mission entities (`story_ent_max`, default
+  40, up to 64, within 180 m) plus mission props (`story_sync_props`, up to 8
+  so combat NPCs/vehicles are never starved), ride inside the host's vehicle
+  as passengers without evicting story NPCs, and relay weapon damage (`h`) and
+  burst-tyre hits to the host.
+- **Auto-partner Jason & Lucia + outfit sync** (`story_auto_partner`): clients
+  automatically play the opposite protagonist (`VI_CHANGE_PLAYER_PED`) when on
+  foot and sync worn outfit pieces (`pedWornKeys` / `pedWornEquip`).
+- **Downed & Revive** (`story_revive`): near-fatal hits put players into a
+  30-second bleedout instead of instantly failing. Teammates within 3.5 m
+  revive with **E** / **A** (native `hudPrompt`); **Backspace** gives up.
+- **3D nametags, shared GPS waypoint & tactical pings**: projected teammate
+  names, distance, health bars, and status badges (`story_nametags`), host
+  waypoint mirrored onto client maps, and **B** / **LB+DPad Down** pings
+  (point / enemy / vehicle, 12 s TTL).
+- **Shared cash rewards & weapons** (`story_share_rewards`): host mission
+  wallet increases are mirrored once to clients, and held weapon/ammo sync
+  automatically in missions (or on demand with **Sync weapons from host**).
+- **Vehicles, combat posture & explosions**: syncs car radio station (when
+  riding with the host), tuning parts, license plates, burst tyres,
+  open/broken doors, crouch/cover/reload/aim posture flags, and explosions
+  (`ADD_OWNED_EXPLOSION` / `ADD_EXPLOSION`).
 - **Cutscene & dialogue streaming**: uses a dedicated TCP stream on port
   `7778` (`stream_port=0` means `port + 1`), separate from the 20 Hz gameplay
   socket on `7777`. Pure-Rust codecs (`VLV1` DCT/delta video, `VA1` IMA-ADPCM
   audio) keep bandwidth low.
-  - Host video capture tries `PrintWindow` (`PW_RENDERFULLCONTENT`) and falls
-    back to desktop `StretchBlt` if needed.
+  - Host video capture uses GPU-accelerated **DXGI Desktop Duplication**
+    (`24 / 30 / 40 fps` quality presets) and falls back automatically to
+    `PrintWindow` (`PW_RENDERFULLCONTENT`) and then desktop `StretchBlt`.
   - Host audio capture tries **WASAPI Process Loopback** (Windows 10 20H1+/11)
     scoped to the game process so Discord/voice chat is excluded; falls back to
     system loopback if unavailable.
@@ -98,11 +124,15 @@ LAN or a direct VPN (Radmin VPN, ZeroTier, Tailscale):
 
 > **En español**: todo corre dentro de `ViceLAN.asi` (sin apps externas), por
 > LAN o VPN (Radmin VPN / ZeroTier / Tailscale). El **host** lleva la historia,
-> las misiones y las cinemáticas; los clientes pausan su propio progreso,
-> reciben objetivos, marcadores, entidades de misión, asiento de copiloto y
-> daño cooperativo. Teclas por defecto libres de conflicto con VODKA (`F5–F10`):
-> **F2 > STORY** para configurarlo, **F3** oculta el HUD, **End/Fin** fuerza el
-> stream de cinemática en el host y **F12** reúne al cliente con el host. Abre
+> las misiones y las cinemáticas (captura **DXGI GPU** a 24/30/40 fps); los
+> clientes juegan como pareja (Jason/Lucia) con ropa sincronizada, sistema de
+> **abatido y revivir** (30 s, **E/A** o **Backspace**), waypoint compartido,
+> nametags 3D + barras de vida, ping táctico (**B**), dinero y armas
+> compartidas, radio/piezas/matrícula/ruedas/puertas, explosiones, postura de
+> combate y objetos de misión. Mando Xbox/PlayStation: **LB+Izq** abre el menú,
+> **LB+Arriba** cinemática/reunirse, **LB+Abajo** ping. Teclas por defecto
+> libres de conflicto con VODKA (`F5–F10`): **F2 > STORY**, **F3** HUD,
+> **End/Fin** cinemática (host), **F12** reunirse (cliente), **B** ping. Abre
 > los puertos TCP **7777 y 7778** en el firewall de Windows.
 
 A game that was in a session when it closed goes back to it when it starts
@@ -176,9 +206,11 @@ every key is documented in the file itself ([`settings.example.ini`](settings.ex
 | `port`, `host_code`, `max_players` | The server this game hosts. |
 | `join_addr`, `join_code` | The lobby this game joins. |
 | `name` | Shown to the others; empty lets the server pick one. |
-| `menu_key`, `players_key`, `hud` | The menu key, the player list key, the status line. |
+| `menu_key`, `hud_key`, `players_key`, `cutscene_key`, `rally_key`, `ping_key`, `hud` | Hotkeys (`f2`, `f3`, `alt`, `end`, `f12`, `b`) and the status line. |
 | `sync_hz` | Position packets a second (20). |
 | `entities`, `ent_max`, `ent_radius`, `ent_hz`, `local_population` | The host's street, shared with the others. |
+| `story_coop`, `story_ent_max`, `story_auto_rally`, `story_auto_partner`, `story_revive`, `story_share_rewards`, `story_nametags`, `story_sync_props` | Story Co-op toggles and mission entity cap (`4..64`, default `40`). |
+| `stream_cutscenes`, `stream_dialogue_audio`, `stream_quality`, `stream_port`, `story_mute_client` | Cutscene/dialogue media streaming (`low`/`medium`/`high`: 24/30/40 fps). |
 | `ped_model`, `gait`, `peds_walk`, `drivers`, `in_air`, `legs_test` | How the other players and the shared street are drawn. |
 
 ### If a client lags

@@ -22,7 +22,7 @@ use crate::live::Live;
 use crate::netio::Url;
 use crate::proto::{self, Gun, Message, Shot, State};
 use crate::share::{Command, Peer, Shared};
-use crate::story::{Hit, StoryState};
+use crate::story::{Boom, Hit, Ping, Revive, StoryState};
 use crate::ws::{Event, Ws};
 
 /// Where the net thread writes what happened.
@@ -292,6 +292,7 @@ struct Joined {
     code: String,
     players: Vec<String>,
     me: String,
+    me_uid: String,
     /// `"host"` when we opened the lobby, `"client"` when we joined one: the
     /// host's game owns the world the others copy.
     role: String,
@@ -307,8 +308,9 @@ fn relay(
     version: u64,
     epoch: u64,
 ) -> Result<(), String> {
-    let Joined { ws, lobby, code, players, me, role } = joined;
+    let Joined { ws, lobby, code, players, me, me_uid, role } = joined;
     let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
+    shared.set_my_uid(me_uid);
     shared.update(|s| {
         s.connected = true;
         s.lobby = lobby_id.to_string();
@@ -325,7 +327,13 @@ fn relay(
     let mut next_state = Instant::now();
     let mut next_entities = Instant::now();
     let mut next_story = Instant::now();
-    let mut last_story_key: Option<(bool, bool, bool, bool, String, u32, bool, bool, u16, bool)> = None;
+    type StoryKey = (bool, bool, bool, bool, String, u32, bool, bool, u16, bool, bool, u32, u32);
+    let mut last_story_key: Option<StoryKey> = None;
+    let mut last_plate = String::new();
+    let mut last_parts: Vec<u32> = Vec::new();
+    let mut next_veh_meta = Instant::now();
+    let mut last_outfit: Vec<[u8; 12]> = Vec::new();
+    let mut next_outfit = Instant::now();
     let mut next_ping = Instant::now();
     let mut ping_ms = 0u32;
     loop {
@@ -348,6 +356,25 @@ fn relay(
                 // same gun in the puppet's: a player carrying a rifle reads as
                 // one from across the street, not as a man with empty hands.
                 packet = packet.with_gun(local.gun).with_model(local.model);
+                packet.pf = local.pf;
+                if local.vehicle.is_some()
+                    && (!local.plate.is_empty() || !local.veh_parts.is_empty())
+                    && (local.plate != last_plate || local.veh_parts != last_parts || now >= next_veh_meta)
+                {
+                    packet.pl = local.plate.clone();
+                    packet.vp = local.veh_parts.clone();
+                    last_plate = local.plate;
+                    last_parts = local.veh_parts;
+                    next_veh_meta = now + Duration::from_secs(3);
+                } else if local.vehicle.is_none() {
+                    last_plate.clear();
+                    last_parts.clear();
+                }
+                if !local.outfit.is_empty() && (local.outfit != last_outfit || now >= next_outfit) {
+                    packet.of = local.outfit.iter().map(proto::encode_worn_key).collect();
+                    last_outfit = local.outfit;
+                    next_outfit = now + Duration::from_secs(5);
+                }
                 // The host's game owns the clock, the weather and the police;
                 // the other clients copy them (see `game::follow`).
                 if role == HOST
@@ -377,6 +404,25 @@ fn relay(
                 json!({ "lobby_id": lobby_id, "data": hit.value() }),
             ))?;
         }
+        // Tactical pings, revives, and explosions.
+        for ping in shared.take_pings_out() {
+            ws.send_text(&proto::envelope(
+                "relay",
+                json!({ "lobby_id": lobby_id, "data": ping.value() }),
+            ))?;
+        }
+        for revive in shared.take_revives_out() {
+            ws.send_text(&proto::envelope(
+                "relay",
+                json!({ "lobby_id": lobby_id, "data": revive.value() }),
+            ))?;
+        }
+        for boom in shared.take_booms_out() {
+            ws.send_text(&proto::envelope(
+                "relay",
+                json!({ "lobby_id": lobby_id, "data": boom.value() }),
+            ))?;
+        }
         // Authoritative Story Co-op state from the host (immediate on change,
         // otherwise every 250 ms).
         if role == HOST
@@ -396,12 +442,29 @@ fn relay(
                         || prev.7 != key.7
                         || prev.8 != key.8
                         || prev.9 != key.9
+                        || prev.10 != key.10
+                        || prev.11 != key.11
+                        || prev.12 != key.12
                 }
                 None => true,
             };
             if changed || now >= next_story {
                 next_story = now + story_period;
-                last_story_key = Some((key.0, key.1, key.2, key.3, key.4.to_string(), key.5, key.6, key.7, key.8, key.9));
+                last_story_key = Some((
+                    key.0,
+                    key.1,
+                    key.2,
+                    key.3,
+                    key.4.to_string(),
+                    key.5,
+                    key.6,
+                    key.7,
+                    key.8,
+                    key.9,
+                    key.10,
+                    key.11,
+                    key.12,
+                ));
                 story.r = HOST.to_string();
                 ws.send_text(&proto::envelope(
                     "relay",
@@ -484,13 +547,13 @@ fn enter_lobby(mut ws: Ws, cfg: &Config) -> Result<Joined, String> {
         return Err("the server put us in no lobby".into());
     }
     let code = reply.text("code");
-    let (players, me) = lobby_people(&reply.payload);
-    Ok(Joined { ws, lobby, code, players, me, role: role.into() })
+    let (players, me, me_uid) = lobby_people(&reply.payload);
+    Ok(Joined { ws, lobby, code, players, me, me_uid, role: role.into() })
 }
 
-/// The players a lobby payload lists, and which of them is us.
-fn lobby_people(payload: &Value) -> (Vec<String>, String) {
-    let me_uid = payload.get("player_uid").and_then(Value::as_str).unwrap_or_default();
+/// The players a lobby payload lists, which of them is us, and our `player_uid`.
+fn lobby_people(payload: &Value) -> (Vec<String>, String, String) {
+    let me_uid = payload.get("player_uid").and_then(Value::as_str).unwrap_or_default().to_string();
     let mut names = Vec::new();
     let mut me = String::new();
     if let Some(players) = payload.get("players").and_then(Value::as_array) {
@@ -507,7 +570,7 @@ fn lobby_people(payload: &Value) -> (Vec<String>, String) {
     if me.is_empty() {
         me = names.first().cloned().unwrap_or_default();
     }
-    (names, me)
+    (names, me, me_uid)
 }
 
 /// One message from the server. `Ok(true)` when the player list changed.
@@ -539,6 +602,27 @@ fn handle(
             if data.get("t").and_then(Value::as_str) == Some("h") {
                 if let Ok(hit) = serde_json::from_value::<Hit>(data) {
                     shared.push_hit_in(&from, hit);
+                }
+                return Ok(false);
+            }
+            // Tactical world ping (`t` = "pg").
+            if data.get("t").and_then(Value::as_str) == Some("pg") {
+                if let Ok(ping) = serde_json::from_value::<Ping>(data) {
+                    shared.push_ping_in(&from, ping);
+                }
+                return Ok(false);
+            }
+            // Co-op downed revive signal (`t` = "rv").
+            if data.get("t").and_then(Value::as_str) == Some("rv") {
+                if let Ok(revive) = serde_json::from_value::<Revive>(data) {
+                    shared.push_revive_in(&from, revive);
+                }
+                return Ok(false);
+            }
+            // Synced explosion (`t` = "x").
+            if data.get("t").and_then(Value::as_str) == Some("x") {
+                if let Ok(boom) = serde_json::from_value::<Boom>(data) {
+                    shared.push_boom_in(&from, boom);
                 }
                 return Ok(false);
             }
@@ -582,6 +666,12 @@ fn handle(
                 }
             }
             let name = if state.n.is_empty() { short(&from) } else { state.n.clone() };
+            let outfit: Vec<[u8; 12]> = state
+                .of
+                .iter()
+                .filter_map(|s| proto::decode_worn_key(s))
+                .take(24)
+                .collect();
             shared.upsert_peer(
                 &from,
                 Peer {
@@ -594,6 +684,10 @@ fn handle(
                     vehicle: state.v,
                     gun: state.g.unwrap_or_else(Gun::default),
                     model: state.pm,
+                    pf: state.pf,
+                    plate: state.pl,
+                    veh_parts: state.vp.into_iter().take(24).collect(),
+                    outfit,
                 },
             );
             Ok(false)
@@ -623,7 +717,7 @@ fn handle(
             Ok(true)
         }
         "lobby_info" => {
-            let (people, _) = lobby_people(&message.payload);
+            let (people, _, _) = lobby_people(&message.payload);
             *players = people;
             Ok(true)
         }
@@ -762,6 +856,10 @@ mod tests {
             vehicle: None,
             gun: Gun::default(),
             model: 0,
+            pf: 0,
+            plate: String::new(),
+            veh_parts: Vec::new(),
+            outfit: Vec::new(),
         };
         host.set_local(Some(here([1.0, 2.0, 3.0])));
         guest.set_local(Some(here([4.0, 5.0, 6.0])));
@@ -918,5 +1016,37 @@ mod tests {
         assert_eq!(hits[0].1.m, 0x1234);
         assert_eq!(hits[0].1.dm, 24);
         assert!(hits[0].1.ms);
+
+        let ping_msg = relay_of(
+            "anon_client",
+            r#"{"t":"pg","n":"bob","p":[10.0,20.0,30.0],"k":1}"#,
+        );
+        handle(&shared, &ping_msg, &mut players, &mut ping, &log).unwrap();
+        let pings = shared.take_pings_in();
+        assert_eq!(pings.len(), 1);
+        assert_eq!(pings[0].0, "anon_client");
+        assert_eq!(pings[0].1.n, "bob");
+        assert_eq!(pings[0].1.k, 1);
+
+        let revive_msg = relay_of(
+            "anon_host",
+            r#"{"t":"rv","n":"alice","target":"anon_client"}"#,
+        );
+        handle(&shared, &revive_msg, &mut players, &mut ping, &log).unwrap();
+        let revives = shared.take_revives_in();
+        assert_eq!(revives.len(), 1);
+        assert_eq!(revives[0].0, "anon_host");
+        assert_eq!(revives[0].1.target, "anon_client");
+
+        let boom_msg = relay_of(
+            "anon_host",
+            r#"{"t":"x","p":[5.0,6.0,7.0],"ek":2,"sc":1.5}"#,
+        );
+        handle(&shared, &boom_msg, &mut players, &mut ping, &log).unwrap();
+        let booms = shared.take_booms_in();
+        assert_eq!(booms.len(), 1);
+        assert_eq!(booms[0].0, "anon_host");
+        assert_eq!(booms[0].1.ek, 2);
+        assert_eq!(booms[0].1.sc, 1.5);
     }
 }

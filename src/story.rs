@@ -14,6 +14,19 @@ use crate::config::Config;
 /// `hudObjective` limit (255 bytes minus safety margin).
 pub const MAX_OBJECTIVE_CHARS: usize = 240;
 
+/// Built-in GTA VI protagonist model keys (`player_story000_00` and `player_story000_01`).
+pub const LEAD_0: u64 = 0x6B13_B6B4_3F95_9856;
+pub const LEAD_1: u64 = 0xFBF1_DAE4_1545_B75D;
+
+/// Returns the complementary protagonist model for auto Jason/Lucia co-op pairing.
+pub fn partner_lead_model(host_model: u64) -> Option<u64> {
+    match host_model {
+        LEAD_0 => Some(LEAD_1),
+        LEAD_1 => Some(LEAD_0),
+        _ => None,
+    }
+}
+
 /// The vehicle the host is currently driving, so clients know whether they can
 /// rally straight into a passenger seat.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -72,6 +85,27 @@ pub struct StoryState {
     /// Host's current vehicle, when driving or seated in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<HostRide>,
+    /// Host's active GPS map waypoint, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wp: Option<[f32; 3]>,
+    /// Host's currently tuned car radio station hash (`0` when none).
+    #[serde(default)]
+    pub rs: u32,
+    /// Host's player ped model key (for auto Jason/Lucia pairing).
+    #[serde(default, with = "crate::proto::u64hex")]
+    pub hm: u64,
+    /// Host's currently held weapon hash (`0` when bare-handed).
+    #[serde(default)]
+    pub hw: u32,
+    /// Host's total ammo count for `hw`.
+    #[serde(default)]
+    pub ha: i32,
+    /// Monotonic sequence number for the latest mission/event cash payout.
+    #[serde(default)]
+    pub rew_seq: u32,
+    /// Amount of the latest mission/event cash payout (`0` when none).
+    #[serde(default)]
+    pub rew_amt: i64,
 }
 
 impl StoryState {
@@ -89,9 +123,27 @@ impl StoryState {
 
     /// Compact equality tuple used to push state changes immediately rather
     /// than waiting for the 250 ms heartbeat.
-    pub fn change_key(&self) -> (bool, bool, bool, bool, &str, u32, bool, bool, u16, bool) {
-        (self.m, self.c, self.f, self.d, self.o.as_str(), self.cv, self.s, self.ad, self.sp, self.v.is_some())
+    pub fn change_key(&self) -> (bool, bool, bool, bool, &str, u32, bool, bool, u16, bool, bool, u32, u32) {
+        (
+            self.m,
+            self.c,
+            self.f,
+            self.d,
+            self.o.as_str(),
+            self.cv,
+            self.s,
+            self.ad,
+            self.sp,
+            self.v.is_some(),
+            self.wp.is_some(),
+            self.rs,
+            self.rew_seq,
+        )
     }
+}
+
+fn default_no_tyre() -> i8 {
+    -1
 }
 
 /// Co-op damage report sent by a client when one of its shots hits a replicated
@@ -116,11 +168,19 @@ pub struct Hit {
     /// True if the target was flagged as a mission entity.
     #[serde(default)]
     pub ms: bool,
+    /// Burst wheel index (`0..=5`) for vehicle tyre sync, or `-1` when none.
+    #[serde(default = "default_no_tyre")]
+    pub ty: i8,
 }
 
 impl Hit {
     pub fn new(m: u64, p: [f32; 3], w: u32, dm: i32, k: u8, ms: bool) -> Hit {
-        Hit { m, p, w, dm: dm.max(0), k, ms }
+        Hit { m, p, w, dm: dm.max(0), k, ms, ty: -1 }
+    }
+
+    pub fn with_tyre(mut self, tyre: i8) -> Hit {
+        self.ty = tyre;
+        self
     }
 
     /// Relay payload with `"t": "h"`.
@@ -128,6 +188,213 @@ impl Hit {
         let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
         value["t"] = json!("h");
         value
+    }
+}
+
+/// Ping marker categories.
+pub const PING_POINT: u8 = 0;
+pub const PING_ENEMY: u8 = 1;
+pub const PING_VEHICLE: u8 = 2;
+
+/// Tactical world ping broadcast to lobby teammates (`"t": "pg"`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ping {
+    #[serde(default)]
+    pub t: String,
+    #[serde(default)]
+    pub n: String,
+    #[serde(default)]
+    pub p: [f32; 3],
+    #[serde(default)]
+    pub k: u8,
+}
+
+impl Ping {
+    pub fn new(name: &str, p: [f32; 3], k: u8) -> Ping {
+        Ping { t: "pg".into(), n: name.into(), p, k }
+    }
+
+    pub fn value(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        value["t"] = json!("pg");
+        value
+    }
+}
+
+/// Co-op revive signal sent when a teammate revives a downed player (`"t": "rv"`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Revive {
+    #[serde(default)]
+    pub t: String,
+    #[serde(default)]
+    pub n: String,
+    #[serde(default)]
+    pub target: String,
+}
+
+impl Revive {
+    pub fn new(from_name: &str, target_uid: &str) -> Revive {
+        Revive { t: "rv".into(), n: from_name.into(), target: target_uid.into() }
+    }
+
+    pub fn value(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        value["t"] = json!("rv");
+        value
+    }
+}
+
+/// Synced explosion event (`"t": "x"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Boom {
+    #[serde(default)]
+    pub p: [f32; 3],
+    #[serde(default)]
+    pub ek: i32,
+    #[serde(default)]
+    pub sc: f32,
+}
+
+impl Boom {
+    pub fn new(p: [f32; 3], ek: i32, sc: f32) -> Boom {
+        Boom { p, ek, sc: sc.clamp(0.2, 4.0) }
+    }
+
+    pub fn value(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        value["t"] = json!("x");
+        value
+    }
+}
+
+/// Bleedout window before a downed player dies normally.
+pub const BLEEDOUT_SECS: u64 = 30;
+/// Post-revive damage grace period so the revived player isn't instantly downed again.
+pub const REVIVE_IMMUNITY: Duration = Duration::from_secs(4);
+
+/// Outcome of one [`DownedState::step`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownedTick {
+    Clear,
+    Active(u64),
+    TimedOut,
+}
+
+/// Pure-Rust bleedout/revive state machine for Story Co-op downed teammates.
+#[derive(Debug, Default)]
+pub struct DownedState {
+    until: Option<Instant>,
+    immune_until: Option<Instant>,
+    last_revived_by: Option<String>,
+}
+
+impl DownedState {
+    pub fn new() -> DownedState {
+        DownedState::default()
+    }
+
+    pub fn is_downed(&self) -> bool {
+        self.until.is_some()
+    }
+
+    pub fn can_enter(&self, now: Instant) -> bool {
+        self.until.is_none() && self.immune_until.is_none_or(|t| now >= t)
+    }
+
+    pub fn enter(&mut self, now: Instant) {
+        self.until = Some(now + Duration::from_secs(BLEEDOUT_SECS));
+        self.last_revived_by = None;
+    }
+
+    pub fn receive_revive(&mut self, by_name: &str, now: Instant) -> bool {
+        if self.until.take().is_some() {
+            self.immune_until = Some(now + REVIVE_IMMUNITY);
+            self.last_revived_by = Some(by_name.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn give_up(&mut self, now: Instant) {
+        self.until = None;
+        self.immune_until = Some(now + REVIVE_IMMUNITY);
+    }
+
+    pub fn reset(&mut self) {
+        self.until = None;
+        self.immune_until = None;
+        self.last_revived_by = None;
+    }
+
+    pub fn step(&mut self, now: Instant) -> DownedTick {
+        let Some(until) = self.until else {
+            return DownedTick::Clear;
+        };
+        if now >= until {
+            self.until = None;
+            self.immune_until = Some(now + REVIVE_IMMUNITY);
+            DownedTick::TimedOut
+        } else {
+            DownedTick::Active(until.saturating_duration_since(now).as_secs().max(1))
+        }
+    }
+}
+
+/// Tracks increases in the host's wallet so clients receive matching co-op cash rewards.
+#[derive(Debug, Default)]
+pub struct CashTracker {
+    last_wallet: Option<i64>,
+    seq: u32,
+    amount: i64,
+    hold_until: Option<Instant>,
+}
+
+const REWARD_HOLD: Duration = Duration::from_secs(6);
+const MAX_SINGLE_REWARD: i64 = 5_000_000;
+
+impl CashTracker {
+    pub fn new() -> CashTracker {
+        CashTracker::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = CashTracker::default();
+    }
+
+    pub fn observe(&mut self, wallet: i64, now: Instant) -> Option<(u32, i64)> {
+        if let Some(until) = self.hold_until
+            && now >= until
+        {
+            self.hold_until = None;
+            self.amount = 0;
+        }
+        if wallet < 0 {
+            return None;
+        }
+        let Some(prev) = self.last_wallet else {
+            self.last_wallet = Some(wallet);
+            return None;
+        };
+        self.last_wallet = Some(wallet);
+        let delta = wallet.saturating_sub(prev);
+        if delta > 0 {
+            let clamped = delta.min(MAX_SINGLE_REWARD);
+            self.seq = self.seq.wrapping_add(1).max(1);
+            self.amount = clamped;
+            self.hold_until = Some(now + REWARD_HOLD);
+            Some((self.seq, clamped))
+        } else {
+            None
+        }
+    }
+
+    pub fn current(&self, now: Instant) -> (u32, i64) {
+        if self.hold_until.is_some_and(|u| now < u) && self.amount > 0 {
+            (self.seq, self.amount)
+        } else {
+            (self.seq, 0)
+        }
     }
 }
 
@@ -431,6 +698,13 @@ mod tests {
             sp: 7778,
             ad: false,
             v: Some(HostRide { m: 0x1234_5678_9ABC_DEF0, p: [10.0, 20.0, 3.0], h: 0.5, mp: 3, occ: 0b01 }),
+            wp: Some([50.0, 60.0, 4.0]),
+            rs: 0x55AA_1122,
+            hm: LEAD_0,
+            hw: 0x1B06_D571,
+            ha: 90,
+            rew_seq: 7,
+            rew_amt: 2500,
         };
         let value = state.value();
         assert_eq!(value["t"], "st");
@@ -441,13 +715,16 @@ mod tests {
 
     #[test]
     fn hit_round_trips_with_hex_model_key_and_clamped_damage() {
-        let hit = Hit::new(0xDEAD_BEEF_CAFE_BABE, [1.0, 2.0, 3.0], 0x1B06_D571, -10, 0, true);
+        let hit = Hit::new(0xDEAD_BEEF_CAFE_BABE, [1.0, 2.0, 3.0], 0x1B06_D571, -10, 0, true).with_tyre(2);
         assert_eq!(hit.dm, 0);
+        assert_eq!(hit.ty, 2);
         let value = hit.value();
         assert_eq!(value["t"], "h");
         assert_eq!(value["m"], "DEADBEEFCAFEBABE");
         let back: Hit = serde_json::from_value(value).unwrap();
         assert_eq!(back, hit);
+        let legacy: Hit = serde_json::from_str(r#"{"m":"0000000000000001","p":[0,0,0]}"#).unwrap();
+        assert_eq!(legacy.ty, -1);
     }
 
     #[test]
@@ -583,5 +860,42 @@ mod tests {
         cfg.stream_cutscenes = true;
         cfg.story_coop = false;
         assert_eq!(desired_stream_mode(&cfg, &state), StreamMode::Off);
+    }
+
+    #[test]
+    fn partner_downed_cash_and_coop_event_packets_work() {
+        assert_eq!(partner_lead_model(LEAD_0), Some(LEAD_1));
+        assert_eq!(partner_lead_model(LEAD_1), Some(LEAD_0));
+        assert_eq!(partner_lead_model(0x1234), None);
+
+        let t0 = Instant::now();
+        let mut downed = DownedState::new();
+        assert!(downed.can_enter(t0));
+        downed.enter(t0);
+        assert!(downed.is_downed());
+        assert_eq!(downed.step(t0 + Duration::from_secs(10)), DownedTick::Active(20));
+        assert!(downed.receive_revive("Lucia", t0 + Duration::from_secs(12)));
+        assert!(!downed.is_downed());
+        assert!(!downed.can_enter(t0 + Duration::from_secs(13)));
+        assert!(downed.can_enter(t0 + Duration::from_secs(17)));
+        downed.enter(t0 + Duration::from_secs(20));
+        assert_eq!(downed.step(t0 + Duration::from_secs(51)), DownedTick::TimedOut);
+
+        let mut cash = CashTracker::new();
+        assert_eq!(cash.observe(1000, t0), None);
+        assert_eq!(cash.observe(800, t0 + Duration::from_secs(1)), None);
+        assert_eq!(cash.observe(3300, t0 + Duration::from_secs(2)), Some((1, 2500)));
+        assert_eq!(cash.current(t0 + Duration::from_secs(4)), (1, 2500));
+        assert_eq!(cash.current(t0 + Duration::from_secs(9)), (1, 0));
+
+        let pg = Ping::new("Jason", [1.0, 2.0, 3.0], PING_ENEMY);
+        assert_eq!(serde_json::from_value::<Ping>(pg.value()).unwrap(), pg);
+        let rv = Revive::new("Lucia", "peer-1");
+        assert_eq!(serde_json::from_value::<Revive>(rv.value()).unwrap(), rv);
+        let bm = Boom::new([4.0, 5.0, 6.0], 2, 10.0);
+        assert_eq!(bm.sc, 4.0);
+        let bv = bm.value();
+        assert_eq!(bv["t"], "x");
+        assert_eq!(serde_json::from_value::<Boom>(bv).unwrap(), bm);
     }
 }
