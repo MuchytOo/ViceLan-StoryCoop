@@ -90,7 +90,7 @@ pub struct Status {
     pub lan_addr: String,
     /// Why the LAN relay is not running although it was asked to.
     pub lan_error: String,
-    /// Story Co-op live status fields shown in the F7 STORY tab and HUD.
+    /// Story Co-op live status fields shown in the F2 STORY tab and HUD.
     pub story_in_mission: bool,
     pub story_in_cutscene: bool,
     pub story_objective: String,

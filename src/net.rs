@@ -78,10 +78,11 @@ fn apply(command: Command, shared: &Shared, live: &Live, log: &Log) {
 
 /// The server this session dials: this game's own when it hosts.
 pub fn server_of(cfg: &Config) -> Result<String, String> {
+    let mk = if cfg.menu_key.is_empty() { "F2".into() } else { cfg.menu_key.to_ascii_uppercase() };
     match cfg.mode {
         Mode::Host => Ok(format!("127.0.0.1:{}", cfg.port)),
-        Mode::Join if cfg.join_addr.is_empty() => Err("no server address: F7 > Join".into()),
-        Mode::Join if cfg.join_code.is_empty() => Err("no lobby code: F7 > Join".into()),
+        Mode::Join if cfg.join_addr.is_empty() => Err(format!("no server address: {mk} > Join")),
+        Mode::Join if cfg.join_code.is_empty() => Err(format!("no lobby code: {mk} > Join")),
         Mode::Join => Ok(cfg.join_addr.clone()),
     }
 }
@@ -104,6 +105,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         }
         let cfg = live.config();
         if !cfg.enabled {
+            let mk = if cfg.menu_key.is_empty() { "F2".into() } else { cfg.menu_key.to_ascii_uppercase() };
             shared.update(|s| {
                 s.enabled = false;
                 s.connected = false;
@@ -113,7 +115,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 s.lobby.clear();
                 s.error.clear();
                 s.server.clear();
-                s.note = "ViceLAN: not in a lobby (F7)".into();
+                s.note = format!("ViceLAN: not in a lobby ({mk})");
             });
             shared.clear_peers();
             shared.set_world(None);

@@ -53,7 +53,7 @@ static DOWN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
 static QUEUE: Mutex<VecDeque<Input>> = Mutex::new(VecDeque::new());
 /// The menu is open: every key is queued.  Closed, only the menu's own key is.
 static CAPTURE: AtomicBool = AtomicBool::new(false);
-static MENU_KEY: AtomicU32 = AtomicU32::new(0x76);
+static MENU_KEY: AtomicU32 = AtomicU32::new(0x71);
 
 /// More than a frame's worth of typing is a queue nobody is emptying.
 const MAX_QUEUED: usize = 64;

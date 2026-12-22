@@ -4,7 +4,7 @@
 //! mod and is the only authority on their own ped; one of them hosts, and the
 //! server in their game ([`relay`]) passes the state packets between the
 //! members of the lobby.  The others join it by its address and code, from the
-//! mod's own menu ([`menu`], F7 in game).
+//! mod's own menu ([`menu`], F2 in game).
 //!
 //! The crate is two halves that never block each other:
 //!

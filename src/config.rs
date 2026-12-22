@@ -100,6 +100,8 @@ pub struct Config {
     pub ped_model: String,
     /// Draw the status line and the player list.
     pub hud: bool,
+    /// The key that shows/hides the HUD status line (`f3` default; `0`: no key).
+    pub hud_key: String,
     /// The key held down to show the player list (a key name, see
     /// [`key_code`]).  Empty or `none`: no key.
     pub players_key: String,
@@ -171,9 +173,9 @@ pub struct Config {
     pub stream_port: u16,
     /// Resolution, frame rate, and DCT quality preset for cutscene streaming.
     pub stream_quality: StreamQuality,
-    /// Key for the host to manually toggle cutscene streaming (`f9`).
+    /// Key for the host to manually toggle cutscene streaming (`end`).
     pub cutscene_key: String,
-    /// Key for the client to rally to the host or board the host's car (`f10`).
+    /// Key for the client to rally to the host or board the host's car (`f12`).
     pub rally_key: String,
 }
 
@@ -186,12 +188,13 @@ impl Default for Config {
             host_code: String::new(),
             join_addr: String::new(),
             join_code: String::new(),
-            menu_key: "f7".into(),
+            menu_key: "f2".into(),
             name: String::new(),
             max_players: 8,
             sync_hz: 20,
             ped_model: "player_story000_00".into(),
             hud: true,
+            hud_key: "f3".into(),
             players_key: "alt".into(),
             entities: true,
             ent_radius: 110.0,
@@ -211,8 +214,8 @@ impl Default for Config {
             stream_dialogue_audio: true,
             stream_port: 0,
             stream_quality: StreamQuality::Medium,
-            cutscene_key: "f9".into(),
-            rally_key: "f10".into(),
+            cutscene_key: "end".into(),
+            rally_key: "f12".into(),
         }
     }
 }
@@ -300,6 +303,7 @@ impl Config {
                 }
                 "ped_model" if !value.is_empty() => cfg.ped_model = value.into(),
                 "hud" => cfg.hud = on(value),
+                "hud_key" => cfg.hud_key = value.to_ascii_lowercase(),
                 "players_key" | "list_key" | "scoreboard_key" => {
                     cfg.players_key = value.to_ascii_lowercase()
                 }
@@ -397,8 +401,9 @@ impl Config {
     pub fn to_text(&self) -> String {
         let c = self;
         format!(
-            "# ViceLAN - settings.  The menu (F7 in game) writes the first part;\n\
-             # the rest is read when the game starts.\n\
+            "# ViceLAN - settings.  The menu (F2 in game) writes the first part;\n\
+             # the rest is read when the game starts.  Default keys avoid\n\
+             # VODKA's F5-F10 hotkeys (every key can be remapped here).\n\
              \n\
              # 1: in a session, which the game goes back to when it starts.  The\n\
              # menu's Host and Join set it, Leave clears it.\n\
@@ -427,8 +432,10 @@ impl Config {
              # The default is the protagonist, so a remote player looks like Jason\n\
              # or Lucia; any name from a ped list works too.\n\
              ped_model={}\n\
-             # The status line at the top of the screen (F8 hides/shows it).\n\
+             # The status line at the top of the screen (hud_key hides/shows it).\n\
              hud={}\n\
+             # Key that shows/hides the status line (f3 by default; 0: no key).\n\
+             hud_key={}\n\
              # The key held down to show the player list: alt, tab, shift,\n\
              # ctrl, f1-f12, a letter, a digit, or 0x.. for any other virtual\n\
              # key.  Let go and it goes away.  0: no key.\n\
@@ -520,6 +527,7 @@ impl Config {
             c.sync_hz,
             c.ped_model,
             if c.hud { 1 } else { 0 },
+            c.hud_key,
             c.players_key,
             if c.entities { 1 } else { 0 },
             c.ent_radius,
@@ -635,7 +643,8 @@ mod tests {
     fn the_defaults_host_on_7777_and_stay_out() {
         let c = Config::default();
         assert!(!c.enabled);
-        assert_eq!((c.mode, c.port, c.menu_key.as_str()), (Mode::Host, 7777, "f7"));
+        assert_eq!((c.mode, c.port, c.menu_key.as_str()), (Mode::Host, 7777, "f2"));
+        assert_eq!((c.hud_key.as_str(), c.cutscene_key.as_str(), c.rally_key.as_str()), ("f3", "end", "f12"));
         assert_eq!(c.sync_hz, 20);
     }
 
@@ -760,10 +769,11 @@ mod tests {
         assert_eq!(defaults.stream_quality, StreamQuality::Medium);
 
         let c = Config::parse(
-            "story_coop=0\nstory_ent_max=99\nstory_auto_rally=off\nstory_mute_client=0\n\
+            "hud_key=F1\nstory_coop=0\nstory_ent_max=99\nstory_auto_rally=off\nstory_mute_client=0\n\
              stream_cutscenes=0\nstream_dialogue_audio=off\nstream_port=9100\n\
              stream_quality=high\ncutscene_key=F11\nrally_key=F12\n",
         );
+        assert_eq!(c.hud_key, "f1");
         assert!(!c.story_coop);
         assert_eq!(c.story_ent_max, 64);
         assert!(!c.story_auto_rally);

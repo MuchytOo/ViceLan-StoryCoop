@@ -1,7 +1,7 @@
 # ViceLAN
 
 Local-network multiplayer for GTA VI (America) on ViceHook. One PC hosts, the
-others join its address with a lobby code, from the mod's own menu (**F7**).
+others join its address with a lobby code, from the mod's own menu (**F2**).
 Nothing goes to the Internet: no online service, no account.
 
 Every player runs the mod and is the only authority on their own character.
@@ -23,10 +23,10 @@ the others copy.
 ## Quick start
 
 1. Install on every PC (see [Install](#install)), then start the game.
-2. **Host** (one PC): press **F7**, tab **HOST**, **HOST A GAME**. The menu shows
+2. **Host** (one PC): press **F2**, tab **HOST**, **HOST A GAME**. The menu shows
    the address and the code to give the others; **COPY ADDRESS AND CODE** puts
    them on the clipboard.
-3. **Join** (every other PC): **F7**, tab **JOIN** (Q/E change tabs), type the
+3. **Join** (every other PC): **F2**, tab **JOIN** (Q/E change tabs), type the
    host's address and the code, **JOIN**.
 
 The first time it hosts, Windows asks to let the game through its firewall:
@@ -39,9 +39,10 @@ New-NetFirewallRule -DisplayName "ViceLAN" -Direction Inbound -Protocol TCP -Loc
 
 ## The menu
 
-**F7** opens and closes it (`menu_key` in the settings). While it is open the
-keyboard is the menu's: the game does not walk, drive or fire on the keys it
-reads.
+**F2** opens and closes it (`menu_key` in the settings). Default hotkeys are
+chosen to avoid VODKA's `F5–F10` bindings (every key can be remapped in
+`ViceLAN\settings.ini`). While it is open the keyboard is the menu's: the game
+does not walk, drive or fire on the keys it reads.
 
 | Keys | |
 |---|---|
@@ -56,17 +57,17 @@ reads.
 |---|---|
 | **HOST** | Your name, port (7777), max players, lobby code (kept from one session to the next, so the others come back with the same code after a restart), **HOST A GAME**. While hosting: the address and code to share, the state of the lobby, **STOP HOSTING**. |
 | **JOIN** | Your name, the host's address (`192.168.1.20`; port 7777 is assumed), the lobby code, **JOIN**. While joined: the server, the state, **LEAVE THE LOBBY**. |
-| **STORY** | Story Co-op toggle, cutscene streaming, mission dialogue audio, stream quality (`low` / `medium` / `high`), auto-rally, mission entity budget (`4..48`), plus Host **Force cutscene stream (F9)** or Client **Rally to host (F10)** / **Board host vehicle**. |
+| **STORY** | Story Co-op toggle, cutscene streaming, mission dialogue audio, stream quality (`low` / `medium` / `high`), auto-rally, mission entity budget (`4..64`), plus Host **Force cutscene stream (End)** or Client **Rally to host (F12)** / **Board host vehicle**. |
 | **PLAYERS** | Who is in the lobby. |
 | **OPTIONS** | The status line, sharing the host's street, how many of its peds and cars are shared. |
 
 Typing works with any keyboard layout. On AZERTY the top row types digits
 without Shift and the `;.` key types the dot, so an address goes in as is.
 
-Outside the menu: **F8** hides the status line at the top of the screen,
-holding **Alt** (`players_key`) shows who is in the lobby, **F9** toggles
-manual cutscene streaming on the host (`cutscene_key`), and **F10** rallies a
-client to the host or into a free passenger seat (`rally_key`).
+Outside the menu: **F3** (`hud_key`) hides the status line at the top of the
+screen, holding **Alt** (`players_key`) shows who is in the lobby, **End**
+toggles manual cutscene streaming on the host (`cutscene_key`), and **F12**
+rallies a client to the host or into a free passenger seat (`rally_key`).
 
 ## Story Co-op
 
@@ -99,8 +100,9 @@ LAN or a direct VPN (Radmin VPN, ZeroTier, Tailscale):
 > LAN o VPN (Radmin VPN / ZeroTier / Tailscale). El **host** lleva la historia,
 > las misiones y las cinemáticas; los clientes pausan su propio progreso,
 > reciben objetivos, marcadores, entidades de misión, asiento de copiloto y
-> daño cooperativo. Abre **F7 > STORY** para configurarlo; **F9** fuerza el
-> stream de cinemática en el host y **F10** reúne al cliente con el host. Abre
+> daño cooperativo. Teclas por defecto libres de conflicto con VODKA (`F5–F10`):
+> **F2 > STORY** para configurarlo, **F3** oculta el HUD, **End/Fin** fuerza el
+> stream de cinemática en el host y **F12** reúne al cliente con el host. Abre
 > los puertos TCP **7777 y 7778** en el firewall de Windows.
 
 A game that was in a session when it closed goes back to it when it starts
@@ -243,10 +245,10 @@ back; the thread does the rest.
 
 | What you see | What to do |
 |---|---|
-| `no server at 192.168.x.x:7777` on the client | Check the host is hosting (F7 > HOST shows its address), that both PCs are on the same network, and that the host's firewall lets the game in (see [Quick start](#quick-start)). Open `http://<host address>:7777/` in a browser on the client: it answers `ViceLAN server ...` when the port is reachable. |
+| `no server at 192.168.x.x:7777` on the client | Check the host is hosting (F2 > HOST shows its address), that both PCs are on the same network, and that the host's firewall lets the game in (see [Quick start](#quick-start)). Open `http://<host address>:7777/` in a browser on the client: it answers `ViceLAN server ...` when the port is reachable. |
 | `no lobby XXXXXX on ...` | The code is wrong, or the host stopped hosting. Copy it again from the host's HOST tab. |
 | `cannot listen on port 7777` on the host | Something else uses the port (`ViceLAN-Server.exe`, another game). Close it, or pick another port on the HOST tab and give the others `IP:port`. |
-| F7 does nothing | Check `ViceHook.log` in the mods folder for a `ViceLAN` line. No line: the `.asi` is not in the folder the launcher loads. Another key: `menu_key=` in `ViceLAN\settings.ini`. |
+| F2 does nothing | Check `ViceHook.log` in the mods folder for a `ViceLAN` line. No line: the `.asi` is not in the folder the launcher loads. Another key: `menu_key=` in `ViceLAN\settings.ini`. |
 | The client stutters | See [If a client lags](#if-a-client-lags). |
 | Both players see the same character | The other player's model has not streamed in yet: it shows `ped_model` for up to 12 s. |
 
@@ -271,22 +273,23 @@ ViceHook. Pas d'Internet, pas de compte.
    [Releases](https://github.com/CeDiBuG/vicelan/releases), puis
    dans PowerShell, dans ce dossier : `.\install.ps1`
    (ou `.\install.ps1 -Mods "J:\chemin\vers\launcher\mods"`).
-2. **Héberger** (un seul PC) : **F7**, onglet **HOST**, **HOST A GAME**. Le menu
+2. **Héberger** (un seul PC) : **F2**, onglet **HOST**, **HOST A GAME**. Le menu
    affiche l'adresse et le code à donner aux autres ; **COPY ADDRESS AND CODE**
    les copie. Autoriser le jeu dans le pare-feu Windows (réseaux privés).
-3. **Rejoindre** (les autres PC) : **F7**, onglet **JOIN** (Q/E pour changer
+3. **Rejoindre** (les autres PC) : **F2**, onglet **JOIN** (Q/E pour changer
    d'onglet), taper l'adresse de l'hôte et le code, **JOIN**.
 
-Touches du menu : flèches pour se déplacer, Entrée pour choisir ou taper,
-Échap pour fermer, Ctrl+V pour coller. La saisie marche en AZERTY. **F8** cache
-la barre d'état, **Alt** maintenu affiche les joueurs.
+Touches du menu (choisies pour éviter les touches **F5–F10** de VODKA, toutes
+modifiables dans `settings.ini`) : flèches pour se déplacer, Entrée pour choisir
+ou taper, Échap pour fermer, Ctrl+V pour coller. La saisie marche en AZERTY.
+**F3** cache la barre d'état, **Alt** maintenu affiche les joueurs.
 
-**Mode Histoire Coop** : **F7 > STORY** (TCP **7777 et 7778** ouverts sur
-l'hôte). **F9** force la diffusion d'une cinématique (hôte) ; **F10** rejoint
-l'hôte ou monte en passager (client). Nécessite **ViceHook 0.14.2+** pour
-l'affichage vidéo et Windows 10 20H1+ pour la capture audio du jeu seul.
+**Mode Histoire Coop** : **F2 > STORY** (TCP **7777 et 7778** ouverts sur
+l'hôte). **End/Fin** force la diffusion d'une cinématique (hôte) ; **F12**
+rejoint l'hôte ou monte en passager (client). Nécessite **ViceHook 0.14.2+**
+pour l'affichage vidéo et Windows 10 20H1+ pour la capture audio du jeu seul.
 
-Si un PC rame : **F7 > OPTIONS**, baisser « Peds and cars shared » ou couper
+Si un PC rame : **F2 > OPTIONS**, baisser « Peds and cars shared » ou couper
 « Share the host's street ». En cas de souci, voir
 [Troubleshooting](#troubleshooting) et le fichier `ViceHook.log`.
 

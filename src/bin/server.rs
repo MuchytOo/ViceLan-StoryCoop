@@ -7,9 +7,9 @@
 //! ```
 //!
 //! It opens one lobby and keeps it open; every player joins it from the menu
-//! (F7 > Join) with this PC's address and the code it prints.  Nobody's game
+//! (F2 > Join) with this PC's address and the code it prints.  Nobody's game
 //! owns the world there: each keeps its own clock, weather and street.  To
-//! share those, one player hosts from the game instead (F7 > Host).
+//! share those, one player hosts from the game instead (F2 > Host).
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -43,7 +43,7 @@ fn main() {
     let ip = relay::local_ip().unwrap_or_else(|| "<this PC's IP, see ipconfig>".into());
     println!("ViceLAN server {}", vicelan::VERSION);
     println!();
-    println!("  In the game, on every PC: F7 > JOIN");
+    println!("  In the game, on every PC: F2 > JOIN");
     println!("    Host address  {ip}:{port}");
     println!("    Lobby code    {code}");
     println!();

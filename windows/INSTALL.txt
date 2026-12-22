@@ -11,26 +11,27 @@ Play together on the same network. No Internet, no account.
 
 2. Start the game with the same version of this mod on every PC.
 
-3. On the PC that hosts: press F7, tab HOST
+3. On the PC that hosts: press F2, tab HOST
      - "HOST A GAME"
      - the menu shows the address and the code to give the others
        ("COPY ADDRESS AND CODE" puts them on the clipboard)
    Windows may ask to let the game through its firewall: allow it on Private
    networks.
 
-4. On the other PCs: press F7, tab JOIN (Q/E change tabs)
+4. On the other PCs: press F2, tab JOIN (Q/E change tabs)
      - "Host address" = the host's address (e.g. 192.168.1.20)
      - "Lobby code"   = the host's code
      - "JOIN"
 
 Menu keys: arrows move, Enter picks or types, Esc closes, Ctrl+V pastes.
-F8 hides the status line; hold Alt for the player list.
-Story Co-op: F7 > STORY (allow TCP ports 7777 and 7778 on the host firewall).
-F9 toggles manual cutscene streaming (host); F10 rallies to host (client).
+Defaults avoid VODKA's F5-F10 hotkeys (all remappable in settings.ini):
+F3 hides the status line; hold Alt for the player list.
+Story Co-op: F2 > STORY (allow TCP ports 7777 and 7778 on the host firewall).
+End toggles manual cutscene streaming (host); F12 rallies to host (client).
 
 No game on the PC that should host? Run ViceLAN-Server.exe there: it prints the
 address and a code, and every player joins it from the JOIN tab.
 
-If a PC lags: F7 > OPTIONS, lower "Peds and cars shared", or turn
+If a PC lags: F2 > OPTIONS, lower "Peds and cars shared", or turn
 "Share the host's street" off.
 See README.md for everything else.

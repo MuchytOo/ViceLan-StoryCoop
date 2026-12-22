@@ -108,7 +108,7 @@ pub struct View<'a> {
     pub peers: &'a [String],
     /// Whether the status line is on.
     pub hud: bool,
-    /// Whether the host has manually forced cutscene streaming ON (F9).
+    /// Whether the host has manually forced cutscene streaming ON (End).
     pub force_cutscene: bool,
     /// A clock in milliseconds: the caret blinks and notes fade on it.
     pub ms: u64,
@@ -834,8 +834,9 @@ impl Menu {
                 lines.push(Line::Text("Fewer shared peds and cars: lighter for the others.".into(), ink::MUTED));
                 lines.push(Line::Text(
                     format!(
-                        "Menu {}    Status line F8    Players: hold {}",
+                        "Menu {}    Status line {}    Players: hold {}",
                         view.cfg.menu_key.to_ascii_uppercase(),
+                        view.cfg.hud_key.to_ascii_uppercase(),
                         view.cfg.players_key.to_ascii_uppercase()
                     ),
                     ink::MUTED,

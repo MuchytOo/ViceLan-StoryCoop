@@ -3220,10 +3220,12 @@ static HUD: AtomicBool = AtomicBool::new(true);
 /// The key held down to show the player list, as a virtual-key code (`0`: no
 /// key).  Set from `players_key` when the mod boots.
 static LIST_KEY: AtomicU32 = AtomicU32::new(0);
-/// Host manual cutscene stream key (`f9` default).
-static CUTSCENE_KEY: AtomicU32 = AtomicU32::new(0x78);
-/// Client rally / board host vehicle key (`f10` default).
-static RALLY_KEY: AtomicU32 = AtomicU32::new(0x79);
+/// Key that toggles the HUD status line (`f3` default).
+static HUD_KEY: AtomicU32 = AtomicU32::new(0x72);
+/// Host manual cutscene stream key (`end` default).
+static CUTSCENE_KEY: AtomicU32 = AtomicU32::new(0x23);
+/// Client rally / board host vehicle key (`f12` default).
+static RALLY_KEY: AtomicU32 = AtomicU32::new(0x7B);
 /// Desired host media stream mode (`StreamMode as u8`).
 static HOST_STREAM_MODE: AtomicU8 = AtomicU8::new(0);
 /// Set on plugin unload so media background threads stop promptly.
@@ -5262,6 +5264,7 @@ unsafe fn boot(module: Module) {
     let hook = HOOK.get().expect("set above");
     let cfg = load_config(module);
     HUD.store(cfg.hud, Ordering::Relaxed);
+    HUD_KEY.store(crate::config::key_code(&cfg.hud_key), Ordering::Relaxed);
     LIST_KEY.store(crate::config::key_code(&cfg.players_key), Ordering::Relaxed);
     CUTSCENE_KEY.store(crate::config::key_code(&cfg.cutscene_key), Ordering::Relaxed);
     RALLY_KEY.store(crate::config::key_code(&cfg.rally_key), Ordering::Relaxed);
@@ -5373,16 +5376,17 @@ fn list_held() -> bool {
     key != 0 && (unsafe { GetAsyncKeyState(key as i32) } as u16) & 0x8000 != 0
 }
 
-/// Every key goes to the menu's queue ([`crate::input`]); F8 shows and hides
-/// the status line; F9 toggles manual cutscene streaming (host); F10 rallies
-/// to the host / boards the host's car (client).
+/// Every key goes to the menu's queue ([`crate::input`]); `hud_key` (F3) shows
+/// and hides the status line; `cutscene_key` (End) toggles manual cutscene
+/// streaming (host); `rally_key` (F12) rallies to the host / boards the host's
+/// car (client).
 unsafe extern "system" fn on_key(key: u32, _repeats: u16, scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
     crate::input::on_key(key, scan, up_now == 0);
     if was_down != 0 || up_now == 0 {
         return;
     }
-    const VK_F8: u32 = 0x77;
-    if key == VK_F8 {
+    let hud_vk = HUD_KEY.load(Ordering::Relaxed);
+    if hud_vk != 0 && key == hud_vk {
         HUD.fetch_xor(true, Ordering::Relaxed);
     } else if let Some(shared) = SHARED.get() {
         let cutscene_vk = CUTSCENE_KEY.load(Ordering::Relaxed);
@@ -5502,6 +5506,7 @@ unsafe extern "system" fn script_main() {
             next_settings = now + Duration::from_secs(1);
             if let Some(live) = LIVE.get() {
                 cfg = live.config();
+                HUD_KEY.store(crate::config::key_code(&cfg.hud_key), Ordering::Relaxed);
                 CUTSCENE_KEY.store(crate::config::key_code(&cfg.cutscene_key), Ordering::Relaxed);
                 RALLY_KEY.store(crate::config::key_code(&cfg.rally_key), Ordering::Relaxed);
             }
@@ -7266,7 +7271,7 @@ unsafe fn menu_frame(hook: &Hook, shared: &Shared, menu: &mut Menu, linger: &mut
     let Some(live) = LIVE.get() else { return };
     let mut cfg = live.config();
     let menu_vk = match crate::config::key_code(&cfg.menu_key) {
-        0 => 0x76, // F7
+        0 => 0x71, // F2
         code => code,
     };
     crate::input::set_menu_key(menu_vk);
@@ -7530,7 +7535,15 @@ pub(crate) fn set_ui(shared: &Shared, shown: bool) {
         live.save(&cfg);
     }
     shared.update(|s| {
-        s.note = if shown { "ViceLAN: status line shown" } else { "ViceLAN: status line hidden (F8)" }.into()
+        s.note = if shown {
+            "ViceLAN: status line shown".into()
+        } else {
+            let hk = LIVE
+                .get()
+                .map(|l| l.config().hud_key.to_ascii_uppercase())
+                .unwrap_or_else(|| "F3".into());
+            format!("ViceLAN: status line hidden ({hk})")
+        };
     });
 }
 
@@ -7547,7 +7560,7 @@ fn clip(text: &str, chars: usize) -> String {
 /// itself, and its tint.
 fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32) {
     if !status.enabled {
-        let key = CONFIG.get().map(|c| c.menu_key.to_ascii_uppercase()).unwrap_or_else(|| "F7".into());
+        let key = CONFIG.get().map(|c| c.menu_key.to_ascii_uppercase()).unwrap_or_else(|| "F2".into());
         return (ink::MUTED, format!("not in a lobby    {key}: menu"), ink::DIM);
     }
     if !status.connected {
